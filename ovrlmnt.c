@@ -511,15 +511,6 @@ typedef struct {
    - otherwise create one unionfs layer of our own.
    The server and web UI from mgvd.elf are intentionally not part of ovrlmnt. */
 
-static int path_exists(const char *path, struct stat *st_out) {
-  struct stat st;
-  if (lstat(path, &st) != 0)
-    return 0;
-  if (st_out)
-    *st_out = st;
-  return 1;
-}
-
 static int copy_file_bytes(const char *src, const char *dst) {
   int in_fd = -1, out_fd = -1;
   char buffer[64 * 1024];
@@ -981,32 +972,28 @@ static int resolve_foreign_layer_path(const char *path, char *out,
   return dir_exists(out);
 }
 static void restore_merged_fakelib(target_t *t) {
-  for (int i = t->fakelib_count - 1; i >= 0; --i) {
+  /* 0x1ee74-0x1ef83: the registry is walked forward. For every entry the
+     destination is unlinked first (0x1eee0), and only then, when the entry
+     carries a backup flag, the .mgv-orig is renamed back (0x1ef38-0x1ef65).
+     A failed rename is reported and the loop moves on; there is no copy
+     fallback in the reference. */
+  for (int i = 0; i < t->fakelib_count; ++i) {
     fakelib_item_t *item = &t->fakelib_items[i];
     if (!item->installed)
       continue;
 
-    if (item->had_original && path_exists(item->backup, NULL)) {
-      if (unlink(item->destination) != 0 && errno != ENOENT) {
-        log_line("fakelib: remove %s failed: %s", item->destination,
+    if (unlink(item->destination) != 0)
+      log_line("fakelib: remove %s failed: %s", item->destination,
+               strerror(errno));
+    else
+      log_line("fakelib: removed %s", item->destination);
+
+    if (item->had_original) {
+      if (rename(item->backup, item->destination) != 0)
+        log_line("fakelib: put back %s failed: %s", item->destination,
                  strerror(errno));
-        continue;
-      }
-      if (rename(item->backup, item->destination) != 0) {
-        if (copy_file_bytes(item->backup, item->destination) != 0) {
-          log_line("fakelib: put back %s failed: %s; backup retained at %s",
-                   item->destination, strerror(errno), item->backup);
-          continue;
-        }
-        unlink(item->backup);
-      }
-      log_line("%s: the other tool's file put back", t->title_id);
-    } else if (!item->had_original) {
-      if (unlink(item->destination) == 0 || errno == ENOENT)
-        log_line("fakelib: removed %s", item->destination);
       else
-        log_line("fakelib: remove %s failed: %s", item->destination,
-                 strerror(errno));
+        log_line("fakelib: %s put back", item->destination);
     }
     item->installed = 0;
   }
@@ -1014,14 +1001,6 @@ static void restore_merged_fakelib(target_t *t) {
   t->fakelib_merged = 0;
   t->common_lib[0] = '\0';
 }
-
-/* Return 1 when installed, 0 when deliberately left untouched, -1 on failure. */
-/* The reference keeps a registry of everything it placed: a count at
-   0xad5a6, a 4-byte flag per entry at 0xad5a7 and 0x400-byte paths at
-   0xad5c0. The flag records whether a .mgv-orig backup exists, which is what
-   teardown uses to decide between restoring and deleting. Entries are written
-   both for files placed now and for files reused from an earlier launch
-   (0x209a7-0x209ea and 0x20d0d-0x20d50). */
 static void fakelib_register(target_t *t, const char *destination,
                              int had_backup) {
   if (t->fakelib_count >= MAX_FAKELIB_FILES)
@@ -1227,14 +1206,17 @@ static int prepare_fakelib(target_t *t) {
 
 static int release_fakelib(target_t *t) {
   int failed = 0;
+  /* 0x1ee4c: the unionfs over common/lib is released whenever we put it
+     there - the flag means that ([rbp-0x58] set at 0x1e4de, cleared at
+     0x1e522 when the files were merged into an existing layer instead).
+     There is no ownership test: a guard that guesses wrong leaves this
+     child mount inside the sandbox and SceShellCore's
+     SceLncTerminateMountRootThread aborts on its own unmount
+     (process_mount.cpp:8279). */
   if (t->fakelib_union_mounted) {
-    char fakelib_dir[MAX_PATH_LEN];
-    snprintf(fakelib_dir, sizeof(fakelib_dir), "%s/fakelib", t->overlay);
-    if (layer_is_from(t->common_lib, "unionfs", fakelib_dir)) {
-      if (tear_down(t->title_id, t->common_lib) != 0)
-        failed = 1;
-    }
-    if (!failed) {
+    if (tear_down(t->title_id, t->common_lib) != 0)
+      failed = 1;
+    else {
       t->fakelib_union_mounted = 0;
       t->common_lib[0] = '\0';
     }
@@ -1577,12 +1559,14 @@ static int unmount_target(target_t *t, const char *reason) {
   if (tear_down(t->title_id, app0) != 0)
     failed = 1;
 
-  /* 0x1ee2b-0x1ee69: the library layer, then mod files, then the original. */
-  if (release_fakelib(t) != 0)
-    failed = 1;
+  /* 0x1ee2b: the mod files, then the original, and the library layer last
+     (0x1ee4c), which is also where the fakelib registry is restored
+     (0x1ee74). */
   if (tear_down(t->title_id, mod) != 0)
     failed = 1;
   if (tear_down(t->title_id, orig) != 0)
+    failed = 1;
+  if (release_fakelib(t) != 0)
     failed = 1;
 
   if (failed) {
