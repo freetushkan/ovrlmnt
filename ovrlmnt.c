@@ -1653,8 +1653,8 @@ static int mount_target(target_t *t, const char *sandbox) {
   log_mount_snapshot("right after the overlay", t->common_lib,
                      t->ampr_mount_filter);
   log_ampr_presence(t, "right after the overlay");
-  list_directory("system libs right after the overlay", t->common_lib, 40,
-                 "ampr");
+  list_directory("system libs right after the overlay", t->common_lib, 200,
+                 NULL);
   return 0;
 }
 
