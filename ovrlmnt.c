@@ -1084,6 +1084,7 @@ static void tick(void) {
         continue;
       }
       t->next_try = 0;
+      t->watch_started = 0;
       t->pid = find_game_pid();
       if (t->pid > 0) {
         log_line("%s: watching eboot.bin pid %d", t->title_id, t->pid);
