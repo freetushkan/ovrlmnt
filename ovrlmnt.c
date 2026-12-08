@@ -493,6 +493,7 @@ typedef struct {
   fakelib_item_t fakelib_items[MAX_FAKELIB_FILES];
 } target_t;
 
+static void load_ampr_mount_filter(target_t *t);
 
 
 /* mgvd.elf fakelib behavior:
