@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/types.h>
 #include <sys/event.h>
 #include <sys/mount.h>
@@ -58,8 +59,9 @@
 #define LOG_DIR "/data/ovrlmnt"
 #endif
 #ifndef MAX_TARGETS
-#define MAX_TARGETS 32
+#define MAX_TARGETS 8
 #endif
+#define MAX_FAKELIB_FILES 8
 #ifndef POLL_INTERVAL_MS
 #define POLL_INTERVAL_MS 200
 #endif
@@ -248,6 +250,15 @@ static void copy_times(const char *mod_path, const struct stat *orig) {
              (long long)orig->st_mtime);
 }
 
+
+typedef struct {
+  char name[256];
+  char destination[MAX_PATH_LEN];
+  char backup[MAX_PATH_LEN];
+  int had_original;
+  int installed;
+} fakelib_item_t;
+
 static int rel_link(const char *tree, const char *rel, const char *name,
                     const char *which, int depth, tree_stats_t *st) {
   char dots[256];
@@ -427,7 +438,311 @@ typedef struct {
   char sandbox[MAX_PATH_LEN];
   time_t next_try;
   time_t next_pid_scan;
+  char common_lib[MAX_PATH_LEN];
+  int fakelib_union_mounted;
+  int fakelib_merged;
+  int fakelib_count;
+  fakelib_item_t fakelib_items[MAX_FAKELIB_FILES];
 } target_t;
+
+
+
+/* mgvd.elf fakelib behavior:
+   - locate the game's inner <sandbox>/*/common/lib directory;
+   - if another payload already mounted a layer there, merge only .sprx/.prx
+     files into that existing layer and preserve collisions as .mgv-orig;
+   - otherwise create one unionfs layer of our own.
+   The server and web UI from mgvd.elf are intentionally not part of ovrlmnt. */
+
+static int path_exists(const char *path, struct stat *st_out) {
+  struct stat st;
+  if (lstat(path, &st) != 0)
+    return 0;
+  if (st_out)
+    *st_out = st;
+  return 1;
+}
+
+static int copy_file_bytes(const char *src, const char *dst) {
+  int in_fd = -1, out_fd = -1;
+  char buffer[64 * 1024];
+  ssize_t n;
+  struct stat src_st;
+
+  in_fd = open(src, O_RDONLY);
+  if (in_fd < 0) {
+    log_line("fakelib: open %s failed: %s", src, strerror(errno));
+    return -1;
+  }
+  if (fstat(in_fd, &src_st) != 0) {
+    log_line("fakelib: stat %s failed: %s", src, strerror(errno));
+    close(in_fd);
+    return -1;
+  }
+
+  out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (out_fd < 0) {
+    log_line("fakelib: create %s failed: %s", dst, strerror(errno));
+    close(in_fd);
+    return -1;
+  }
+
+  int failed = 0;
+  while ((n = read(in_fd, buffer, sizeof(buffer))) > 0) {
+    ssize_t written = 0;
+    while (written < n) {
+      ssize_t w = write(out_fd, buffer + written, (size_t)(n - written));
+      if (w <= 0) {
+        failed = 1;
+        break;
+      }
+      written += w;
+    }
+    if (failed)
+      break;
+  }
+  if (n < 0)
+    failed = 1;
+  if (!failed && fsync(out_fd) != 0)
+    failed = 1;
+  if (fchmod(out_fd, (src_st.st_mode & 0777) | 0444) != 0)
+    log_line("fakelib: chmod %s failed: %s", dst, strerror(errno));
+  close(out_fd);
+  close(in_fd);
+
+  if (failed) {
+    int saved = errno;
+    unlink(dst);
+    log_line("fakelib: copy %s -> %s failed: %s", src, dst,
+             strerror(saved));
+    errno = saved;
+    return -1;
+  }
+  return 0;
+}
+
+/* Return the per-title inner common/lib directory (usually
+   <sandbox>/<random-name>/common/lib), not a guessed fixed path. */
+static int find_common_lib(const char *sandbox, char *out, size_t out_len) {
+  DIR *dir = opendir(sandbox);
+  if (!dir)
+    return -1;
+
+  struct dirent *entry;
+  int found = 0;
+  while ((entry = readdir(dir)) != NULL) {
+    if (is_dot(entry->d_name) || !strncmp(entry->d_name, "_ovl_", 5))
+      continue;
+
+    char candidate[MAX_PATH_LEN];
+    snprintf(candidate, sizeof(candidate), "%s/%s/common/lib", sandbox,
+             entry->d_name);
+    struct stat st;
+    if (stat(candidate, &st) == 0 && S_ISDIR(st.st_mode)) {
+      strlcpy(out, candidate, out_len);
+      found = 1;
+      break;
+    }
+  }
+  closedir(dir);
+  return found ? 0 : -1;
+}
+
+static void restore_merged_fakelib(target_t *t) {
+  for (int i = t->fakelib_count - 1; i >= 0; --i) {
+    fakelib_item_t *item = &t->fakelib_items[i];
+    if (!item->installed)
+      continue;
+
+    if (item->had_original && path_exists(item->backup, NULL)) {
+      if (unlink(item->destination) != 0 && errno != ENOENT) {
+        log_line("fakelib: remove %s failed: %s", item->destination,
+                 strerror(errno));
+        continue;
+      }
+      if (rename(item->backup, item->destination) != 0) {
+        if (copy_file_bytes(item->backup, item->destination) != 0) {
+          log_line("fakelib: put back %s failed: %s", item->destination,
+                   strerror(errno));
+          continue;
+        }
+        unlink(item->backup);
+      }
+      log_line("%s: the other tool's file put back", t->title_id);
+    } else if (!item->had_original) {
+      if (unlink(item->destination) == 0 || errno == ENOENT)
+        log_line("fakelib: removed %s", item->destination);
+      else
+        log_line("fakelib: remove %s failed: %s", item->destination,
+                 strerror(errno));
+    }
+    item->installed = 0;
+  }
+  t->fakelib_count = 0;
+  t->fakelib_merged = 0;
+  t->common_lib[0] = '\\0';
+}
+
+static int merge_fakelib_into_existing_layer(target_t *t,
+                                              const char *fakelib_dir,
+                                              const char *common_lib) {
+  DIR *dir = opendir(fakelib_dir);
+  if (!dir) {
+    log_line("fakelib: opendir %s failed: %s", fakelib_dir, strerror(errno));
+    return -1;
+  }
+
+  strlcpy(t->common_lib, common_lib, sizeof(t->common_lib));
+  struct dirent *entry;
+  int placed = 0;
+
+  while ((entry = readdir(dir)) != NULL) {
+    if (is_dot(entry->d_name))
+      continue;
+    if (!is_library_file(entry->d_name)) {
+      log_line("%s/%s is not a library (.sprx/.prx), skipped", fakelib_dir,
+               entry->d_name);
+      continue;
+    }
+    if (t->fakelib_count >= MAX_FAKELIB_FILES) {
+      log_line("fakelib: file limit (%d) reached", MAX_FAKELIB_FILES);
+      break;
+    }
+
+    char source[MAX_PATH_LEN], destination[MAX_PATH_LEN], backup[MAX_PATH_LEN];
+    snprintf(source, sizeof(source), "%s/%s", fakelib_dir, entry->d_name);
+    snprintf(destination, sizeof(destination), "%s/%s", common_lib,
+             entry->d_name);
+    snprintf(backup, sizeof(backup), "%s.mgv-orig", destination);
+
+    struct stat source_st, dest_st, backup_st;
+    if (lstat(source, &source_st) != 0 || !S_ISREG(source_st.st_mode)) {
+      log_line("fakelib: %s is not a regular file, skipped", source);
+      continue;
+    }
+
+    int dest_exists = path_exists(destination, &dest_st);
+    int backup_exists = path_exists(backup, &backup_st);
+
+    /* A backup left by an interrupted/earlier run is authoritative. Restore
+       it before preparing this launch, rather than backing up our old copy. */
+    if (backup_exists && !dest_exists) {
+      if (rename(backup, destination) == 0) {
+        dest_exists = path_exists(destination, &dest_st);
+        backup_exists = 0;
+        log_line("%s: the other tool's file left aside by an earlier launch put back",
+                 t->title_id);
+      }
+    }
+
+    if (backup_exists && dest_exists) {
+      log_line("%s (%lld bytes) and %s both exist: left as they are",
+               destination, (long long)dest_st.st_size, backup);
+      continue;
+    }
+
+    fakelib_item_t *item = &t->fakelib_items[t->fakelib_count];
+    memset(item, 0, sizeof(*item));
+    strlcpy(item->name, entry->d_name, sizeof(item->name));
+    strlcpy(item->destination, destination, sizeof(item->destination));
+    strlcpy(item->backup, backup, sizeof(item->backup));
+    item->had_original = dest_exists;
+
+    if (dest_exists) {
+      if (link(destination, backup) != 0 &&
+          copy_file_bytes(destination, backup) != 0) {
+        log_line("fakelib: could not preserve %s: %s", destination,
+                 strerror(errno));
+        continue;
+      }
+      log_line("%s of the other tool (%lld bytes) set aside as .mgv-orig for this launch",
+               destination, (long long)dest_st.st_size);
+    }
+
+    if (copy_file_bytes(source, destination) != 0) {
+      if (item->had_original) {
+        unlink(backup);
+      }
+      continue;
+    }
+
+    item->installed = 1;
+    ++t->fakelib_count;
+    ++placed;
+    log_line("fakelib/%s placed (%lld bytes)", entry->d_name,
+             (long long)source_st.st_size);
+  }
+
+  closedir(dir);
+  t->fakelib_merged = placed > 0;
+  if (placed)
+    log_line("fakelib merged into the existing layer %s: %d file(s)",
+             common_lib, placed);
+  return placed;
+}
+
+static int prepare_fakelib(target_t *t) {
+  char fakelib_dir[MAX_PATH_LEN];
+  snprintf(fakelib_dir, sizeof(fakelib_dir), "%s/fakelib", t->overlay);
+  if (!dir_exists(fakelib_dir))
+    return 0;
+
+  char common_lib[MAX_PATH_LEN] = {0};
+  int waited_ms = 0;
+  while (!g_stop && waited_ms <= 15000) {
+    if (find_common_lib(t->sandbox, common_lib, sizeof(common_lib)) == 0)
+      break;
+    usleep(5000);
+    waited_ms += 5;
+  }
+  if (!common_lib[0]) {
+    log_line("fakelib: no <sandbox>/*/common/lib after %d ms", waited_ms);
+    return 0;
+  }
+
+  struct statfs layer;
+  if (find_layer(common_lib, &layer)) {
+    log_line("other tool's library layer before ours: %s (%s)",
+             layer.f_mntonname, layer.f_fstypename);
+    log_line("adding our fakelib files to the existing library layer (no second unionfs)");
+    int result =
+        merge_fakelib_into_existing_layer(t, fakelib_dir, common_lib);
+    if (result < 0)
+      return -1;
+    return 0;
+  }
+
+  log_line("mounting fakelib (unionfs over the system libs)");
+  if (mount_logged("unionfs", t->title_id, fakelib_dir, common_lib) == 0) {
+    strlcpy(t->common_lib, common_lib, sizeof(t->common_lib));
+    t->fakelib_union_mounted = 1;
+    return 0;
+  }
+
+  /* Do not attempt a second unionfs layer after a mount conflict. */
+  log_line("%s: fakelib not placed at all; game continues without it",
+           t->title_id);
+  return 0;
+}
+
+static int release_fakelib(target_t *t) {
+  int failed = 0;
+  if (t->fakelib_union_mounted) {
+    char fakelib_dir[MAX_PATH_LEN];
+    snprintf(fakelib_dir, sizeof(fakelib_dir), "%s/fakelib", t->overlay);
+    if (layer_is_from(t->common_lib, "unionfs", fakelib_dir)) {
+      if (tear_down(t->title_id, t->common_lib) != 0)
+        failed = 1;
+    }
+    if (!failed) {
+      t->fakelib_union_mounted = 0;
+      t->common_lib[0] = '\\0';
+    }
+  }
+  if (!t->fakelib_union_mounted && t->fakelib_merged)
+    restore_merged_fakelib(t);
+  return failed ? -1 : 0;
+}
 
 static target_t g_targets[MAX_TARGETS];
 static int g_target_count = 0;
@@ -678,6 +993,9 @@ static int unmount_target(target_t *t, const char *reason) {
   if (layer_is_ours(orig, app0) && tear_down(t->title_id, orig) != 0)
     failed = 1;
 
+  if (release_fakelib(t) != 0)
+    failed = 1;
+
   if (layer_is_ours(app0, tree) ||
       layer_is_ours(mod, t->overlay) || layer_is_ours(orig, app0))
     failed = 1;
@@ -708,6 +1026,10 @@ static int mount_target(target_t *t, const char *sandbox) {
     t->mounted = 1;
     return 0;
   }
+
+  if (prepare_fakelib(t) != 0)
+    log_line("%s: fakelib preparation had errors; continuing with app0 overlay",
+             t->title_id);
 
   if (mkdir(orig, 0755) != 0 && errno != EEXIST) {
     log_line("%s: mkdir %s failed: %s", t->title_id, orig, strerror(errno));
@@ -768,6 +1090,7 @@ static int mount_target(target_t *t, const char *sandbox) {
     rmdir(mod);
     rmdir(orig);
     t->mounted = 0;
+    release_fakelib(t);
     return -1;
   }
 
