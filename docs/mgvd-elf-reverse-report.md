@@ -150,10 +150,16 @@ checks whether the game sees the AMPR module after launch.
 
 ### Porting status
 
-The current `ovrlmnt.c` does not contain AMPR index/command handling or the
-name-to-module-ID loader; it only ports the app0 tree, fakelib mount/merge,
-and process/sandbox watcher. This is a material functional difference from
-`mgvd.elf` and must be treated as an outstanding part of the reconstruction.
+The current `ovrlmnt.c` reads the optional per-title
+`/data/app_overlay/<title_id>/ampr_emu.index.game` file (up to 4 MiB) into
+memory and uses its contents as a filter for mount-path diagnostics. That is
+a narrow diagnostic path, not a reconstruction of the AMPR index/command
+runtime: the port does not yet reproduce the semantics of
+`ampr_emu.index*`, `ampr_assets.index*`, or `ampr_commands.bin`, nor their
+read/write/rename lifecycle. It also checks whether `libSceAmpr.sprx` is
+visible and records mount snapshots. No AMPR state file is deleted based only
+on its name; destructive cleanup remains disabled until its original control
+flow and ownership rules are confirmed.
 
 The AMPR strings and loader table do not by themselves prove that AMPR caused
 the reported game crash. In the supplied console log, `libSceAmpr.sprx` is
