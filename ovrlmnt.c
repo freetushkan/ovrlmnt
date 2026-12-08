@@ -1502,7 +1502,7 @@ static int watch_game_process(target_t *t, pid_t pid, int *exit_status,
 
   struct kevent change;
   EV_SET(&change, (uintptr_t)pid, EVFILT_PROC,
-         EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+         EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_EXIT, 0, NULL);
   if (kevent(kq, &change, 1, NULL, 0, NULL) < 0) {
     int saved = errno;
     close(kq);
