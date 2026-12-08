@@ -135,6 +135,29 @@ static void log_line(const char *fmt, ...) {
   }
 }
 
+/* Same notification request layout used by the PS5 Payload SDK sample. */
+typedef struct {
+  char reserved[45];
+  char message[3075];
+} notify_request_t;
+
+extern int sceKernelSendNotificationRequest(int device,
+                                             notify_request_t *request,
+                                             size_t size, int blocking);
+
+static void notifyf(const char *fmt, ...) {
+  notify_request_t request;
+  memset(&request, 0, sizeof(request));
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(request.message, sizeof(request.message), fmt, ap);
+  va_end(ap);
+
+  int rc = sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
+  if (rc != 0)
+    log_line("notification request failed: 0x%x", rc);
+}
+
 static int dir_exists(const char *path) {
   struct stat st;
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
@@ -1699,6 +1722,9 @@ int main(void) {
   else
     log_line("ovrlmnt started; SceSysCore not found yet; %d target(s)",
              g_target_count);
+
+  notifyf("App Overlay loaded (%d root(s)). Start the game now.",
+          g_target_count);
 
   while (!g_stop) {
     tick();
