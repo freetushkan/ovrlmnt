@@ -1,32 +1,59 @@
 # ovrlmnt
 
-A minimal PS5 payload that watches per-title localization folders and mounts
-file overlays when the matching application sandbox appears.
+A PS5 localization-overlay payload based on the filesystem and mount mechanics
+reverse-engineered from the supplied `mgvd.elf`. It keeps the file-overlay
+and fakelib behaviors while omitting the HTTP server, browser UI, updater,
+installer, account/linking flows, and unrelated MGV features.
 
 ## Runtime behavior
 
-The watcher scans these roots continuously:
+The watcher scans:
 
 - `/data/app_overlay`
 - `/mnt/usb0/app_overlay` through `/mnt/usb3/app_overlay`
 - `/mnt/ext0/app_overlay` and `/mnt/ext1/app_overlay`
 
-Each target folder must be named with a supported title ID, for example
-`PPSA12345`. Its files mirror the game's `app0` directory structure.
+Each per-title folder is named with the title ID (for example `PPSA12345`).
+Files inside it mirror the game's `app0` tree. Optional PS5 libraries go in
+its `fakelib/` subdirectory and must have `.sprx` or `.prx` extensions.
 
-When a matching sandbox is ready, ovrlmnt keeps the original `app0` mounted,
-mounts the localization directory separately, builds a merged path tree, and
-mounts that tree over `app0`. Files present in the localization folder replace
-the corresponding game files; all other paths continue to resolve to the
-original game content.
+When the matching game sandbox is ready, the payload:
 
-This diagnostic build deliberately does not mount `unionfs` or modify
-`common/lib`. It isolates the `app0` localization overlay so the game-launch
-freeze can be investigated independently of library injection.
+1. Finds the title sandbox and its inner `*/common/lib` directory.
+2. Handles `fakelib/` first:
+   - If `common/lib` is already a mount point owned by another layer, it does
+     **not** create a second `unionfs`. It copies the selected `.sprx` and
+     `.prx` files into that existing layer and preserves colliding files as
+     `.mgv-orig` backups for restoration when the game exits.
+   - If there is no existing mount layer, it mounts one `unionfs` from the
+     title's `fakelib/` directory onto the discovered `common/lib`.
+   - If the inner library path does not appear, fakelib is skipped rather than
+     mounting to a guessed path.
+3. Mounts the original `app0` at `_ovl_orig` and the localization folder at
+   `_ovl_mod`, both using `nullfs`.
+4. Builds `_ovl_tree`: localized paths point to `_ovl_mod`; all other paths
+   point to `_ovl_orig`. Relative symlinks keep the targets resolvable inside
+   the game sandbox.
+5. Mounts `_ovl_tree` over `app0`, then watches the game process/sandbox.
+6. On game exit, removes its own `app0` layers, restores any files backed up
+   in an existing library layer, or unmounts its own `unionfs`.
 
-The payload watches the game process and sandbox lifetime, then removes only
-the mount layers it created. Diagnostic output is written to
-`/data/ovrlmnt/ovrlmnt.log` and sent to stderr.
+Replacement files inherit the packaged file's timestamps and are made
+readable. A top-level `fakelib/` directory is treated as library input, not as
+an `app0` directory.
+
+## Diagnostics
+
+Logs are written to `/data/ovrlmnt/ovrlmnt.log` and stderr. The payload logs
+which fakelib path was selected, whether it reused an existing layer or
+mounted its own, the symlink-tree counts, and mount/teardown failures.
+
+## Reverse-engineering notes
+
+The reverse-engineering report for the supplied `mgvd.elf` records the ELF
+metadata, the relevant function ranges, and the recovered mount/fakelib
+decision flow. It is included at
+[`docs/mgvd-elf-reverse-report.md`](docs/mgvd-elf-reverse-report.md).
 
 ## Build
 
@@ -44,10 +71,13 @@ cmake --build build --parallel
 ```
 
 The build produces `build/ovrlmnt.elf`. The `kernel_sys` library is linked for
-the PS5 mount and process-inspection interfaces used by the payload.
+PS5 mount and process-inspection interfaces.
 
 ## GitHub Actions
 
 The workflow in `.github/workflows/build.yml` builds the ELF on pushes, pull
 requests and manual runs. It uploads the resulting `ovrlmnt.elf` as the
 `ovrlmnt-ps5` workflow artifact.
+
+**CI success confirms compilation only.** Runtime behavior still needs to be
+tested on the PS5.
