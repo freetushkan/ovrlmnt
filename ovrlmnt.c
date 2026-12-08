@@ -105,7 +105,7 @@ static void log_line(const char *fmt, ...) {
   vsnprintf(message, sizeof(message), fmt, ap);
   va_end(ap);
 
-  fprintf(stderr, "[appoverlay] %s\\n", message);
+  fprintf(stderr, "[appoverlay] %s\n", message);
 
   mkdir("/data/app_overlay", 0777);
   time_t now = time(NULL);
@@ -116,21 +116,21 @@ static void log_line(const char *fmt, ...) {
 
   FILE *app_log = fopen("/data/app_overlay/appoverlay.log", "a");
   if (app_log) {
-    fprintf(app_log, "[%s] %s\\n", stamp, message);
+    fprintf(app_log, "[%s] %s\n", stamp, message);
     fflush(app_log);
     fsync(fileno(app_log));
     fclose(app_log);
   }
 
   if (g_diag_fp) {
-    fprintf(g_diag_fp, "%s\\n", message);
+    fprintf(g_diag_fp, "%s\n", message);
     fflush(g_diag_fp);
   }
 
   mkdir(LOG_DIR, 0777);
   FILE *fp = fopen(LOG_FILE, "a");
   if (fp) {
-    fprintf(fp, "[%s] %s\\n", stamp, message);
+    fprintf(fp, "[%s] %s\n", stamp, message);
     fclose(fp);
   }
 }
@@ -1446,13 +1446,13 @@ static int unmount_target(target_t *t, const char *reason) {
   t->delayed_diag_at_ms = 0;
   t->pid = 0;
   t->common_lib[0] = '\0';
+  log_line("%s: released (%s)", t->title_id, reason);
   if (g_diag_fp) {
     fflush(g_diag_fp);
     fsync(fileno(g_diag_fp));
     fclose(g_diag_fp);
     g_diag_fp = NULL;
   }
-  log_line("%s: released (%s)", t->title_id, reason);
   return 0;
 
 retained:
