@@ -459,23 +459,25 @@ static void link_tree(const char *orig, const char *overlay, const char *tree,
 }
 
 static int tear_down(const char *title_id, const char *path) {
+  (void)title_id;
+  /* 0x20700: exactly two attempts, a plain unmount and one with MNT_FORCE
+     (0x80000), and no sleep in between. SceShellCore's
+     SceLncTerminateMountRootThread starts releasing the game mount root the
+     moment the title exits, so any retry delay here becomes its abort(). */
   if (!is_mounted(path, NULL))
     return 0;
-  for (int attempt = 0; attempt < UNMOUNT_ATTEMPTS; ++attempt) {
-    if (unmount(path, 0) == 0) {
-      log_line("%s: unmounted %s", title_id, path);
-      return 0;
-    }
-    if (errno == EINVAL || errno == ENOENT)
-      return 0;
-    if (unmount(path, MNT_FORCE) == 0) {
-      log_line("%s: force-unmounted %s", title_id, path);
-      return 0;
-    }
-    log_line("%s: unmount %s failed: %s (attempt %d)", title_id, path,
-             strerror(errno), attempt + 1);
-    usleep(UNMOUNT_RETRY_MS * 1000);
+
+  if (unmount(path, 0) == 0 || errno == EINVAL || errno == ENOENT) {
+    log_line("unmounted %s", path);
+    return 0;
   }
+
+  if (unmount(path, MNT_FORCE) == 0 || errno == EINVAL || errno == ENOENT) {
+    log_line("force-unmounted %s", path);
+    return 0;
+  }
+
+  log_line("unmount %s failed: %s", path, strerror(errno));
   return -1;
 }
 
@@ -1565,27 +1567,29 @@ static int unmount_target(target_t *t, const char *reason) {
       tree[MAX_PATH_LEN];
   paths_for(t, app0, orig, mod, tree);
 
-  /* Never unmount the console's original app0 PFS. Remove our visible app0
-     layer first. If it remains mounted, keep its source layers alive too:
-     tearing those down underneath the symlink tree can strand the game or
-     prevent ProcessStarter from releasing the original PFS. */
-  if (layer_is_ours(app0, tree) && tear_down(t->title_id, app0) != 0)
-    goto retained;
-  if (layer_is_ours(app0, tree))
-    goto retained;
+  /* 0x1ed0e-0x1ed15: the layer over app0 is released FIRST and with no
+     ownership test. SceShellCore unmounts the game mount root as soon as the
+     title exits, and a child mount left on <sandbox>/app0 makes that unmount
+     fail: process_mount.cpp:8279 then calls abort() from
+     SceLncTerminateMountRootThread. A guard that guesses wrong keeps the
+     mount exactly when it has to disappear, so no guard is used here. */
+  int failed = 0;
+  if (tear_down(t->title_id, app0) != 0)
+    failed = 1;
 
+  /* 0x1ee2b-0x1ee69: the library layer, then mod files, then the original. */
   if (release_fakelib(t) != 0)
-    goto retained;
+    failed = 1;
+  if (tear_down(t->title_id, mod) != 0)
+    failed = 1;
+  if (tear_down(t->title_id, orig) != 0)
+    failed = 1;
 
-  if (layer_is_ours(mod, t->overlay) && tear_down(t->title_id, mod) != 0)
-    goto retained;
-  if (layer_is_ours(mod, t->overlay))
-    goto retained;
-
-  if (layer_is_ours(orig, app0) && tear_down(t->title_id, orig) != 0)
-    goto retained;
-  if (layer_is_ours(orig, app0))
-    goto retained;
+  if (failed) {
+    log_line("%s: layers still mounted after %s; retaining overlay paths",
+             t->title_id, reason);
+    return -1;
+  }
 
   rm_tree(tree);
   rmdir(tree);
@@ -1610,10 +1614,6 @@ static int unmount_target(target_t *t, const char *reason) {
   t->mod_file_count = 0;
   return 0;
 
-retained:
-  log_line("%s: layers still mounted after %s; retaining overlay paths",
-           t->title_id, reason);
-  return -1;
 }
 
 static int mount_target(target_t *t, const char *sandbox) {
