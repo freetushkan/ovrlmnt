@@ -111,7 +111,7 @@ static void handle_signal(int sig) {
 }
 
 static void log_line(const char *fmt, ...) {
-  char message[1024];
+  char message[0x800];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(message, sizeof(message), fmt, ap);
@@ -819,16 +819,25 @@ static int getfsstat_cached(struct statfs **out, int flags) {
 static uint32_t g_last_mount_hash;
 static int g_have_mount_hash;
 
-/* mgvd prints every mount entry with its own fprintf straight to the
-   diagnostic stream. The port used to build the whole table in one 64 KiB
-   heap block and hand it to log_line as a single %s; log_line keeps a 1 KiB
-   message buffer, so vsnprintf cut the dump mid-line and everything after it
-   was silently dropped. With FMEM under pressure that allocation plus a fsync
-   per line could also stall the worker while the tree was already mounted over
-   app0, which leaves the console wedged. Stream bounded lines instead: one
-   fopen, one fsync, no truncated content. */
-#define MOUNT_SNAPSHOT_MAX_LINES 256
-#define MOUNT_SNAPSHOT_LINE_LEN 320
+/* The reference builds the whole snapshot in a 64 KiB heap block and flushes
+   it with a single fprintf straight to appoverlay.log (0x204f6-0x20623),
+   followed by free + fflush + fsync. It never passes through the log message
+   buffer, so nothing is truncated, and a repeated table collapses into one
+   "same N as above" line keyed by a djb2 hash of the block. */
+static void snapshot_write(const char *text) {
+  mkdir("/data/app_overlay", 0777);
+  FILE *app_log = fopen("/data/app_overlay/appoverlay.log", "a");
+  if (app_log) {
+    fputs(text, app_log);
+    fflush(app_log);
+    fsync(fileno(app_log));
+    fclose(app_log);
+  }
+  if (g_diag_fp) {
+    fputs(text, g_diag_fp);
+    fflush(g_diag_fp);
+  }
+}
 
 static void log_mount_snapshot(const char *when, const char *prefix_path,
                                const char *title_id) {
@@ -844,24 +853,16 @@ static void log_mount_snapshot(const char *when, const char *prefix_path,
   }
 
   size_t prefix_len = prefix_path ? strlen(prefix_path) : 0;
-  char stamp[32];
-  time_t now = time(NULL);
-  struct tm tm_local;
-  localtime_r(&now, &tm_local);
-  strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_local);
-
-  mkdir("/data/app_overlay", 0777);
-  FILE *app_log = fopen("/data/app_overlay/appoverlay.log", "a");
-
-  uint32_t hash = 0x1505;
+  char *entries = malloc(0x10000);
+  char *text = malloc(0x11000);
+  if (!entries || !text) {
+    free(entries);
+    free(text);
+    return;
+  }
+  size_t used = 0;
   int shown = 0;
-  int truncated = 0;
-  char line[MOUNT_SNAPSHOT_LINE_LEN];
-
-#define SNAPSHOT_EMIT()                                                         do {                                                                            if (app_log)                                                                    fprintf(app_log, "[%s] %s\n", stamp, line);                                 fprintf(g_diag_fp, "%s\n", line);                                            for (const unsigned char *h = (const unsigned char *)line; *h; ++h)             hash = (hash * 33U) + *h;                                                 } while (0)
-
-  snprintf(line, sizeof(line), "== mounts (%s), %d total:", when, count);
-  SNAPSHOT_EMIT();
+  entries[0] = 0;
 
   for (int i = 0; i < count; ++i) {
     const char *from = mounts[i].f_mntfromname;
@@ -871,54 +872,45 @@ static void log_mount_snapshot(const char *when, const char *prefix_path,
     if (!selected && title_id && title_id[0])
       selected = strstr(on, title_id) != NULL ||
                  strstr(from, title_id) != NULL;
-    if (!selected) {
+    if (!selected)
       selected = strstr(from, "shadow") != NULL ||
                  strstr(on, "shadow") != NULL ||
                  strstr(from, "app_overlay") != NULL ||
                  strstr(from, "fakelib") != NULL ||
                  strstr(from, "backport") != NULL;
-    }
     if (!selected)
       continue;
 
-    if (shown >= MOUNT_SNAPSHOT_MAX_LINES) {
-      truncated = 1;
+    /* The reference keeps appending while at least 1 KiB is left. */
+    if (used + 0x400 >= 0x10000)
       break;
-    }
 
-    snprintf(line, sizeof(line), "  %s on %s (%s)", from, on,
-             mounts[i].f_fstypename);
-    SNAPSHOT_EMIT();
+    int n = snprintf(entries + used, 0x10000 - used, "%s on %s (%s)\n",
+                     from, on, mounts[i].f_fstypename);
+    if (n < 0 || (size_t)n >= 0x10000 - used)
+      break;
+    used += (size_t)n;
     ++shown;
   }
 
-  if (truncated)
-    snprintf(line, sizeof(line), "  ... more entries not shown (%d total)",
-             count);
-  else
-    snprintf(line, sizeof(line), "(%d shown)", shown);
-  SNAPSHOT_EMIT();
+  uint32_t hash = 0x1505;
+  for (const unsigned char *h = (const unsigned char *)entries; *h; ++h)
+    hash = (hash * 33U) + *h;
 
-#undef SNAPSHOT_EMIT
-
-  if (app_log) {
-    fflush(app_log);
-    fsync(fileno(app_log));
-    fclose(app_log);
-  }
-  fflush(g_diag_fp);
-
-  if (g_have_mount_hash && hash == g_last_mount_hash) {
-    /* Same table as the previous snapshot: the streamed lines above are the
-       record, the hash only keeps the caller-side marker honest. */
-    log_line("== mounts (%s): same %d as the previous snapshot (%d total)",
+  if (g_have_mount_hash && hash == g_last_mount_hash)
+    snprintf(text, 0x11000, "== mounts (%s): same %d as above (%d total)\n",
              when, shown, count);
-  }
+  else
+    snprintf(text, 0x11000, "== mounts (%s), %d total:\n%s(%d shown)\n",
+             when, count, entries, shown);
+
+  snapshot_write(text);
 
   g_last_mount_hash = hash;
   g_have_mount_hash = 1;
+  free(entries);
+  free(text);
 }
-
 static void status_stage(target_t *t, const char *stage) {
   if (!t->status_path[0] || !stage || !stage[0])
     return;
@@ -1019,31 +1011,36 @@ static void list_directory(const char *label, const char *path,
   log_line("%s: %d matching entr(y/ies), %d displayed", label, matched, shown);
 }
 
-/* mgvd's mount resolver follows a nullfs view back to its source.
-   If a parent of common/lib is already nullfs-mounted by another payload,
-   merging into the visible path can land in the wrong layer; translate the
-   path through f_mntfromname plus the suffix below f_mntonname instead. */
-static int resolve_nullfs_backing_path(const char *path, char *out,
-                                       size_t out_len) {
+/* mgvd finds a foreign library layer by looking for a unionfs mounted
+   exactly on common/lib (0x1dff0-0x1e0f1): f_fstypename must be "unionfs",
+   f_mntonname must equal the visible path, the source loses an "<above>:"
+   prefix, must start with /data/ or /user/data/, and must not live under
+   /app_overlay/ (that is our own fakelib). The source plus the suffix below
+   the mountpoint is then checked to be a directory. Never a second unionfs. */
+static int resolve_foreign_layer_path(const char *path, char *out,
+                                      size_t out_len) {
   struct statfs fs;
   if (statfs(path, &fs) != 0)
     return 0;
-  if (strcmp(fs.f_fstypename, "nullfs") != 0)
+  if (strcmp(fs.f_fstypename, "unionfs") != 0)
+    return 0;
+  if (strcmp(fs.f_mntonname, path) != 0)
+    return 0;
+
+  const char *from = fs.f_mntfromname;
+  if (strncmp(from, "<above>:", 8) == 0)
+    from += 8;
+  if (strncmp(from, "/data/", 6) != 0 && strncmp(from, "/user/data/", 11) != 0)
+    return 0;
+  if (strstr(from, "/app_overlay/") != NULL)
     return 0;
 
   size_t mount_len = strlen(fs.f_mntonname);
-  if (mount_len == 0 || strncmp(path, fs.f_mntonname, mount_len) != 0)
-    return 0;
-  if (path[mount_len] != '\0' && path[mount_len] != '/')
-    return 0;
-
   const char *suffix = path + mount_len;
-  if (snprintf(out, out_len, "%s%s", fs.f_mntfromname, suffix) >=
-      (int)out_len)
+  if (snprintf(out, out_len, "%s%s", from, suffix) >= (int)out_len)
     return 0;
   return dir_exists(out);
 }
-
 static void restore_merged_fakelib(target_t *t) {
   for (int i = t->fakelib_count - 1; i >= 0; --i) {
     fakelib_item_t *item = &t->fakelib_items[i];
@@ -1265,8 +1262,8 @@ static int prepare_fakelib(target_t *t) {
   }
 
   char backing_lib[MAX_PATH_LEN] = {0};
-  if (resolve_nullfs_backing_path(common_lib, backing_lib,
-                                  sizeof(backing_lib))) {
+  if (resolve_foreign_layer_path(common_lib, backing_lib,
+                                 sizeof(backing_lib))) {
     log_line("other tool's library layer before ours: %s -> %s",
              common_lib, backing_lib);
     log_line("adding our fakelib files to the existing library layer (no second unionfs)");
