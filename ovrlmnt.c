@@ -60,12 +60,6 @@
 #ifndef SANDBOX_ROOT
 #define SANDBOX_ROOT "/mnt/sandbox"
 #endif
-#ifndef OVERLAY_ROOT
-#define OVERLAY_ROOT "/data/app_overlay"
-#endif
-#ifndef CONFIG_FILE
-#define CONFIG_FILE "/data/ovrlmnt/ovrlmnt.conf"
-#endif
 #ifndef LOG_FILE
 #define LOG_FILE "/data/ovrlmnt/ovrlmnt.log"
 #endif
@@ -102,8 +96,6 @@
 #endif
 
 static volatile sig_atomic_t g_stop = 0;
-static int g_quiet = 0;
-static int g_no_fakelib = 0;
 
 static const char *const g_roots[] = {
     "/data/app_overlay",    "/mnt/usb0/app_overlay", "/mnt/usb1/app_overlay",
@@ -123,8 +115,7 @@ static void log_line(const char *fmt, ...) {
   vsnprintf(message, sizeof(message), fmt, ap);
   va_end(ap);
 
-  if (!g_quiet)
-    fprintf(stderr, "%s\n", message);
+  fprintf(stderr, "%s\n", message);
 
   mkdir(CONFIG_DIR, 0777);
   FILE *fp = fopen(LOG_FILE, "a");
@@ -139,37 +130,9 @@ static void log_line(const char *fmt, ...) {
   fclose(fp);
 }
 
-static void note(const char *fmt, ...) {
-  if (g_quiet)
-    return;
-  char message[1024];
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(message, sizeof(message), fmt, ap);
-  va_end(ap);
-  printf("[ovrlmnt] %s\n", message);
-  fflush(stdout);
-}
-
 static int dir_exists(const char *path) {
   struct stat st;
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-static int mkdir_p(const char *path) {
-  char tmp[MAX_PATH_LEN];
-  if (strlen(path) >= sizeof(tmp))
-    return -1;
-  strcpy(tmp, path);
-  for (char *p = tmp + 1; *p; ++p) {
-    if (*p != '/')
-      continue;
-    *p = '\0';
-    mkdir(tmp, 0755);
-    *p = '/';
-  }
-  mkdir(tmp, 0755);
-  return dir_exists(tmp) ? 0 : -1;
 }
 
 static int find_layer(const char *path, struct statfs *out) {
@@ -194,13 +157,18 @@ static int is_mounted(const char *path, const char *fstype) {
   return !fstype || strcmp(layer.f_fstypename, fstype) == 0;
 }
 
-static int layer_is_ours(const char *path, const char *from) {
+static int layer_is_from(const char *path, const char *fstype,
+                          const char *from) {
   struct statfs layer;
   if (!find_layer(path, &layer))
     return 0;
-  if (strcmp(layer.f_fstypename, "nullfs") != 0)
+  if (fstype && strcmp(layer.f_fstypename, fstype) != 0)
     return 0;
-  return strcmp(layer.f_mntfromname, from) == 0;
+  return !from || strcmp(layer.f_mntfromname, from) == 0;
+}
+
+static int layer_is_ours(const char *path, const char *from) {
+  return layer_is_from(path, "nullfs", from);
 }
 
 /* nmount iovec is fstype/from/fspath plus the errmsg buffer mgvd passes.
@@ -241,6 +209,12 @@ typedef struct {
 
 static int is_dot(const char *name) {
   return !strcmp(name, ".") || !strcmp(name, "..");
+}
+
+static int is_library_file(const char *name) {
+  size_t len = strlen(name);
+  return (len > 5 && !strcmp(name + len - 5, ".sprx")) ||
+         (len > 4 && !strcmp(name + len - 4, ".prx"));
 }
 
 static void rm_tree(const char *path) {
@@ -383,7 +357,11 @@ static void link_tree(const char *orig, const char *overlay, const char *tree,
     if (rel_link(tree, rel, entry->d_name, MOD_NAME, depth, st) == 0) {
       ++st->mod_links;
       if (!st->first_mod[0])
-        snprintf(st->first_mod, sizeof(st->first_mod), "%s", entry->d_name);
+        if (rel && rel[0])
+          snprintf(st->first_mod, sizeof(st->first_mod), "%s/%s", rel,
+                   entry->d_name);
+        else
+          snprintf(st->first_mod, sizeof(st->first_mod), "%s", entry->d_name);
     }
   }
   closedir(dir);
@@ -422,7 +400,11 @@ static void link_tree(const char *orig, const char *overlay, const char *tree,
     if (rel_link(tree, rel, entry->d_name, MOD_NAME, depth, st) == 0) {
       ++st->mod_links;
       if (!st->first_mod[0])
-        snprintf(st->first_mod, sizeof(st->first_mod), "%s", entry->d_name);
+        if (rel && rel[0])
+          snprintf(st->first_mod, sizeof(st->first_mod), "%s/%s", rel,
+                   entry->d_name);
+        else
+          snprintf(st->first_mod, sizeof(st->first_mod), "%s", entry->d_name);
     }
   }
   closedir(dir);
@@ -579,10 +561,7 @@ static int merge_fakelib(const char *title, const char *fakelib,
   while ((entry = readdir(dir)) != NULL) {
     if (is_dot(entry->d_name))
       continue;
-    size_t len = strlen(entry->d_name);
-    int sprx = len > 5 && !strcmp(entry->d_name + len - 5, ".sprx");
-    int prx = len > 4 && !strcmp(entry->d_name + len - 4, ".prx");
-    if (!sprx && !prx) {
+    if (!is_library_file(entry->d_name)) {
       log_line("%s/%s is not a library (.sprx/.prx), skipped", fakelib,
                entry->d_name);
       continue;
@@ -626,7 +605,7 @@ static int mount_fakelib(const char *title, const char *overlay,
   if (dir) {
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
-      if (is_dot(entry->d_name))
+      if (is_dot(entry->d_name) || !is_library_file(entry->d_name))
         continue;
       char src[MAX_PATH_LEN];
       snprintf(src, sizeof(src), "%s/%s", fakelib, entry->d_name);
@@ -642,6 +621,7 @@ static int mount_fakelib(const char *title, const char *overlay,
 typedef struct {
   char title_id[32];
   char overlay[MAX_PATH_LEN];
+  int root_index;
   int mounted;
   int fakelib_union;
   int fakelib_merged;
@@ -651,6 +631,7 @@ typedef struct {
   char sandbox[MAX_PATH_LEN];
   char common_lib[MAX_PATH_LEN];
   time_t next_try;
+  time_t next_pid_scan;
 } target_t;
 
 static target_t g_targets[MAX_TARGETS];
@@ -680,71 +661,61 @@ static int looks_like_title(const char *name) {
   return 1;
 }
 
-static int have_title(const char *title) {
+static int target_index(const char *title) {
   for (int i = 0; i < g_target_count; ++i)
     if (!strcmp(g_targets[i].title_id, title))
-      return 1;
-  return 0;
+      return i;
+  return -1;
 }
 
-static int discover_targets(void) {
+/* Rescan roots continuously so USB storage mounted after payload startup is
+   picked up without restarting the watcher. Existing active targets are never
+   redirected to a different root during a game session. */
+static void discover_targets(void) {
   for (int r = 0; g_roots[r]; ++r) {
     DIR *dir = opendir(g_roots[r]);
     if (!dir)
       continue;
-    note("overlay root: %s", g_roots[r]);
+
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
-      if (!looks_like_title(entry->d_name) || have_title(entry->d_name))
+      if (!looks_like_title(entry->d_name))
         continue;
-      if (g_target_count == MAX_TARGETS)
-        break;
-      target_t *t = &g_targets[g_target_count];
+
+      char overlay[MAX_PATH_LEN];
+      snprintf(overlay, sizeof(overlay), "%s/%s", g_roots[r], entry->d_name);
+      if (!dir_exists(overlay))
+        continue;
+
+      int index = target_index(entry->d_name);
+      if (index >= 0) {
+        target_t *t = &g_targets[index];
+        if (!t->mounted &&
+            (r < t->root_index || !dir_exists(t->overlay))) {
+          strlcpy(t->overlay, overlay, sizeof(t->overlay));
+          t->root_index = r;
+          log_line("target %s directory selected: %s", t->title_id,
+                   t->overlay);
+        }
+        continue;
+      }
+
+      if (g_target_count == MAX_TARGETS) {
+        log_line("target limit (%d) reached; ignoring %s", MAX_TARGETS,
+                 entry->d_name);
+        continue;
+      }
+
+      target_t *t = &g_targets[g_target_count++];
       memset(t, 0, sizeof(*t));
       strlcpy(t->title_id, entry->d_name, sizeof(t->title_id));
-      snprintf(t->overlay, sizeof(t->overlay), "%s/%s", g_roots[r],
-               entry->d_name);
-      ++g_target_count;
-      note("discovered %s -> %s", t->title_id, t->overlay);
+      strlcpy(t->overlay, overlay, sizeof(t->overlay));
+      t->root_index = r;
+      log_line("target discovered: %s -> %s", t->title_id, t->overlay);
     }
+
     closedir(dir);
   }
-  return g_target_count;
-}
-
-static int load_targets(const char *path) {
-  FILE *fp = fopen(path, "r");
-  if (!fp) {
-    note("config not readable: %s (%s) - using auto-discovery", path,
-         strerror(errno));
-    return -2;
-  }
-  char line[2048];
-  int lineno = 0;
-  while (fgets(line, sizeof(line), fp)) {
-    ++lineno;
-    trim(line);
-    if (line[0] == '\0' || line[0] == '#')
-      continue;
-    char title[32] = {0}, overlay[MAX_PATH_LEN] = {0}, flag[32] = {0};
-    int fields = sscanf(line, "%31s %1023s %31s", title, overlay, flag);
-    if (fields < 2) {
-      log_line("config line %d ignored: need title_id and overlay_dir", lineno);
-      continue;
-    }
-    if (g_target_count == MAX_TARGETS) {
-      log_line("too many targets, line %d ignored", lineno);
-      continue;
-    }
-    target_t *t = &g_targets[g_target_count];
-    memset(t, 0, sizeof(*t));
-    strlcpy(t->title_id, title, sizeof(t->title_id));
-    strlcpy(t->overlay, overlay, sizeof(t->overlay));
-    (void)flag;
-    ++g_target_count;
-  }
-  fclose(fp);
-  return 0;
 }
 
 /* Prefer the slot whose app0/sce_sys is a real directory. A sandbox entry
@@ -755,7 +726,6 @@ static int find_sandbox_for(const char *title_id, char *out, size_t out_len) {
     return -1;
   size_t title_len = strlen(title_id);
   long best_index = -1;
-  int best_full = 0;
   char best[MAX_PATH_LEN] = {0};
   struct dirent *entry;
   while ((entry = readdir(dir)) != NULL) {
@@ -773,11 +743,11 @@ static int find_sandbox_for(const char *title_id, char *out, size_t out_len) {
     snprintf(sce, sizeof(sce), "%s/sce_sys", app0);
     if (!dir_exists(app0))
       continue;
-    int full = dir_exists(sce);
-    if (best_index < 0 || (full && !best_full) ||
-        (full == best_full && index < best_index)) {
+    if (!dir_exists(sce))
+      continue; /* Wait until the game sandbox has finished creating app0. */
+    if (best_index < 0 || index < best_index) {
       best_index = index;
-      best_full = full;
+      best_full = 1;
       snprintf(best, sizeof(best), "%s", entry->d_name);
     }
   }
@@ -902,33 +872,45 @@ static void restore_merged_libs(target_t *t);
 static int unmount_target(target_t *t, const char *reason) {
   if (!t->mounted && !t->sandbox[0])
     return 0;
+
   char app0[MAX_PATH_LEN], orig[MAX_PATH_LEN], mod[MAX_PATH_LEN],
-      tree[MAX_PATH_LEN];
+      tree[MAX_PATH_LEN], fakelib[MAX_PATH_LEN];
   paths_for(t, app0, orig, mod, tree);
+  snprintf(fakelib, sizeof(fakelib), "%s/fakelib", t->overlay);
 
   int failed = 0;
   restore_merged_libs(t);
-  if (tear_down(t->title_id, app0) != 0)
+
+  /* Never unmount the console's original app0 PFS. Only remove layers whose
+     source is one of the mountpoints created by this payload. */
+  if (layer_is_ours(app0, tree) && tear_down(t->title_id, app0) != 0)
     failed = 1;
-  if (t->fakelib_union && tear_down(t->title_id, t->common_lib) != 0)
+  if (t->fakelib_union && is_mounted(t->common_lib, "unionfs") &&
+      tear_down(t->title_id, t->common_lib) != 0)
     failed = 1;
-  if (tear_down(t->title_id, mod) != 0)
+  if (layer_is_ours(mod, t->overlay) && tear_down(t->title_id, mod) != 0)
     failed = 1;
-  if (tear_down(t->title_id, orig) != 0)
+  if (layer_is_ours(orig, app0) && tear_down(t->title_id, orig) != 0)
     failed = 1;
 
-  rm_tree(tree);
-  rmdir(tree);
-  rmdir(mod);
-  rmdir(orig);
+  if (layer_is_ours(app0, tree) || is_mounted(t->common_lib, "unionfs") &&
+                                      t->fakelib_union ||
+      layer_is_ours(mod, t->overlay) || layer_is_ours(orig, app0))
+    failed = 1;
 
   if (!failed) {
+    rm_tree(tree);
+    rmdir(tree);
+    rmdir(mod);
+    rmdir(orig);
     t->mounted = 0;
     t->fakelib_union = 0;
+    t->fakelib_merged = 0;
+    t->watch_started = 0;
     log_line("%s: released (%s)", t->title_id, reason);
-    note("released %s (%s)", t->title_id, reason);
   } else {
-    log_line("%s: layers still mounted after %s", t->title_id, reason);
+    log_line("%s: layers still mounted after %s; retaining overlay paths",
+             t->title_id, reason);
   }
   return failed ? -1 : 0;
 }
@@ -943,7 +925,7 @@ static void restore_merged_libs(target_t *t) {
     return;
   struct dirent *entry;
   while ((entry = readdir(dir)) != NULL) {
-    if (is_dot(entry->d_name))
+    if (is_dot(entry->d_name) || !is_library_file(entry->d_name))
       continue;
     char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
     snprintf(dst, sizeof(dst), "%s/%s", t->fakelib_layer, entry->d_name);
@@ -971,6 +953,17 @@ static int mount_target(target_t *t, const char *sandbox) {
     return 0;
   }
 
+  struct statfs app0_layer;
+  if (find_layer(app0, &app0_layer) &&
+      (strcmp(app0_layer.f_fstypename, "nullfs") == 0 ||
+       strcmp(app0_layer.f_fstypename, "unionfs") == 0)) {
+    log_line("%s: app0 already has an external %s layer (%s); refusing to "
+             "stack another overlay",
+             t->title_id, app0_layer.f_fstypename,
+             app0_layer.f_mntfromname);
+    return -1;
+  }
+
   if (mkdir(orig, 0755) != 0 && errno != EEXIST) {
     log_line("%s: mkdir %s failed: %s", t->title_id, orig, strerror(errno));
     return -1;
@@ -989,13 +982,12 @@ static int mount_target(target_t *t, const char *sandbox) {
   t->fakelib_union = 0;
   t->fakelib_layer[0] = '\0';
   t->common_lib[0] = '\0';
-  int fakelib_rc = 0;
-  if (g_no_fakelib) {
-    log_line("%s: fakelib disabled by --no-fakelib", t->title_id);
-  } else {
-    fakelib_rc = mount_fakelib(t->title_id, t->overlay, sandbox, t->common_lib,
-                               sizeof(t->common_lib), &t->fakelib_merged);
-  }
+  int fakelib_rc = mount_fakelib(t->title_id, t->overlay, sandbox,
+                                  t->common_lib, sizeof(t->common_lib),
+                                  &t->fakelib_merged);
+  if (fakelib_rc != 0)
+    log_line("%s: fakelib setup failed; continuing with app0 files only",
+             t->title_id);
   if (fakelib_rc == 0 && t->common_lib[0] && !t->fakelib_merged &&
       is_mounted(t->common_lib, "unionfs"))
     t->fakelib_union = 1;
@@ -1004,12 +996,14 @@ static int mount_target(target_t *t, const char *sandbox) {
                          sizeof(t->fakelib_layer));
 
   log_line("%s: mounting app0 -> _ovl_orig (nullfs)", t->title_id);
-  if (mount_logged("nullfs", t->title_id, app0, orig) != 0)
+  if (mount_logged("nullfs", t->title_id, app0, orig) != 0) {
+    unmount_target(t, "mount rollback");
     return -1;
+  }
 
   log_line("%s: mounting the mod files -> _ovl_mod (nullfs)", t->title_id);
   if (mount_logged("nullfs", t->title_id, t->overlay, mod) != 0) {
-    tear_down(t->title_id, orig);
+    unmount_target(t, "mount rollback");
     return -1;
   }
 
@@ -1026,27 +1020,26 @@ static int mount_target(target_t *t, const char *sandbox) {
   if (st.errors != 0) {
     log_line("%s: not covering app0 (mod links %d, errors %d)", t->title_id,
              st.mod_links, st.errors);
-    tear_down(t->title_id, mod);
-    tear_down(t->title_id, orig);
-    if (t->fakelib_union)
-      tear_down(t->title_id, t->common_lib);
-    t->fakelib_union = 0;
+    unmount_target(t, "invalid overlay tree");
     return -1;
   }
   if (st.mod_links <= 0) {
     log_line("%s: no mod links, app0 left untouched", t->title_id);
-    tear_down(t->title_id, mod);
-    tear_down(t->title_id, orig);
+    if (layer_is_ours(mod, t->overlay))
+      tear_down(t->title_id, mod);
+    if (layer_is_ours(orig, app0))
+      tear_down(t->title_id, orig);
+    rm_tree(tree);
+    rmdir(tree);
+    rmdir(mod);
+    rmdir(orig);
     t->mounted = t->fakelib_union || t->fakelib_merged;
     return t->mounted ? 0 : -1;
   }
 
   log_line("%s: mounting the tree over app0 (nullfs)", t->title_id);
   if (mount_logged("nullfs", t->title_id, tree, app0) != 0) {
-    tear_down(t->title_id, mod);
-    tear_down(t->title_id, orig);
-    if (t->fakelib_union)
-      tear_down(t->title_id, t->common_lib);
+    unmount_target(t, "mount rollback");
     return -1;
   }
 
@@ -1064,16 +1057,20 @@ static int mount_target(target_t *t, const char *sandbox) {
 
   t->mounted = 1;
   log_line("%s: overlay active on %s", t->title_id, sandbox);
-  note("applied %s: %s -> %s", t->title_id, t->overlay, sandbox);
+  log_line("%s: applied %s -> %s", t->title_id, t->overlay, sandbox);
   return 0;
 }
 
 static void tick(void) {
+  discover_targets();
+
   for (int i = 0; i < g_target_count; ++i) {
     target_t *t = &g_targets[i];
 
     if (!t->mounted) {
       char sandbox[MAX_PATH_LEN] = {0};
+      if (!dir_exists(t->overlay))
+        continue;
       if (find_sandbox_for(t->title_id, sandbox, sizeof(sandbox)) != 0)
         continue;
       if (t->next_try && time(NULL) < t->next_try)
@@ -1086,17 +1083,24 @@ static void tick(void) {
       t->next_try = 0;
       t->watch_started = 0;
       t->pid = find_game_pid();
+      t->next_pid_scan = time(NULL) + 1;
       if (t->pid > 0) {
         log_line("%s: watching eboot.bin pid %d", t->title_id, t->pid);
-        note("%s: watching pid %d", t->title_id, t->pid);
       } else {
-        log_line("%s: eboot.bin not found; will also watch sandbox lifetime",
+        log_line("%s: eboot.bin not found yet; watching sandbox lifetime",
                  t->title_id);
       }
       continue;
     }
 
     int gone = 0;
+    if (t->pid <= 0 && time(NULL) >= t->next_pid_scan) {
+      t->pid = find_game_pid();
+      t->next_pid_scan = time(NULL) + 1;
+      if (t->pid > 0)
+        log_line("%s: eboot.bin appeared, watching pid %d", t->title_id,
+                 t->pid);
+    }
     if (t->pid > 0) {
       if (!t->watch_started) {
         log_line("%s: entering kqueue exit watcher for pid %d", t->title_id,
@@ -1118,65 +1122,51 @@ static void tick(void) {
 
     if (gone) {
       log_line("%s: game exited, unmounting", t->title_id);
-      unmount_target(t, "game exited");
-      t->pid = 0;
-      t->sandbox[0] = '\0';
+      if (unmount_target(t, "game exited") == 0) {
+        t->pid = 0;
+        t->sandbox[0] = '\0';
+        t->next_pid_scan = 0;
+      }
     }
   }
 }
 
 static void shutdown_all(const char *reason) {
-  for (int i = 0; i < g_target_count; ++i)
-    unmount_target(&g_targets[i], reason);
+  for (int i = 0; i < g_target_count; ++i) {
+    target_t *t = &g_targets[i];
+    if (t->mounted && t->sandbox[0] && dir_exists(t->sandbox)) {
+      if (t->pid <= 0 || kill(t->pid, 0) == 0 || errno == EPERM) {
+        log_line("%s: keeping overlay mounted while its sandbox is active",
+                 t->title_id);
+        continue;
+      }
+    }
+    unmount_target(t, reason);
+  }
 }
 
-int main(int argc, char **argv) {
-  int once = 0, list = 0;
-  for (int i = 1; i < argc; ++i) {
-    if (!strcmp(argv[i], "--once"))
-      once = 1;
-    else if (!strcmp(argv[i], "--list"))
-      list = 1;
-    else if (!strcmp(argv[i], "--quiet"))
-      g_quiet = 1;
-    else if (!strcmp(argv[i], "--no-fakelib"))
-      g_no_fakelib = 1;
-  }
-
+int main(void) {
   signal(SIGINT, handle_signal);
   signal(SIGTERM, handle_signal);
   signal(SIGHUP, handle_signal);
 
-  if (load_targets(CONFIG_FILE) != 0)
-    discover_targets();
-
-  if (list) {
-    for (int i = 0; i < g_target_count; ++i)
-      printf("%s\t%s\n", g_targets[i].title_id, g_targets[i].overlay);
-    return 0;
-  }
-
+  discover_targets();
   pid_t syscore = find_syscore_pid();
   if (syscore > 0)
-    log_line("ovrlmnt started (fakelib), watching SceSysCore pid %d, "
-             "%d target(s)",
-             syscore, g_target_count);
+    log_line("ovrlmnt started, watching SceSysCore pid %d; %d target(s)",
+             (int)syscore, g_target_count);
   else
-    log_line("ovrlmnt started, SceSysCore.elf not found, %d target(s)",
+    log_line("ovrlmnt started; SceSysCore not found yet; %d target(s)",
              g_target_count);
 
-  do {
+  while (!g_stop) {
     tick();
-    if (once)
+    if (syscore > 0 && kill(syscore, 0) != 0 && errno == ESRCH) {
+      log_line("SceSysCore pid %d exited", (int)syscore);
       break;
-    if (syscore > 0) {
-      if (kill(syscore, 0) != 0 && errno == ESRCH) {
-        log_line("SceSysCore pid %d exited", (int)syscore);
-        break;
-      }
     }
     usleep(POLL_INTERVAL_MS * 1000);
-  } while (!g_stop);
+  }
 
   shutdown_all("daemon stop");
   log_line("ovrlmnt stopped");
