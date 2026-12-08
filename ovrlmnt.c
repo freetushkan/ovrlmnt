@@ -1072,9 +1072,11 @@ static int mount_target(target_t *t, const char *sandbox) {
     snprintf(via_game, sizeof(via_game), "%s/%s", app0, st.first_mod);
     snprintf(via_mod, sizeof(via_mod), "%s/%s", t->overlay, st.first_mod);
     if (stat(via_game, &gs) == 0 && stat(via_mod, &ms) == 0) {
-      log_line("%s: verify %s: %s (size %lld)", t->title_id, st.first_mod,
-               gs.st_size == ms.st_size ? "OVERLAY OK" : "MISMATCH",
-               (long long)gs.st_size);
+      int same_file = gs.st_dev == ms.st_dev && gs.st_ino == ms.st_ino;
+      log_line("%s: verify %s: %s (game size %lld, mod size %lld)",
+               t->title_id, st.first_mod,
+               same_file ? "OVERLAY OK" : "MISMATCH",
+               (long long)gs.st_size, (long long)ms.st_size);
     }
   }
 
