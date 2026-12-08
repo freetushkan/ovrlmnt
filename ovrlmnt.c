@@ -675,7 +675,7 @@ static void load_ampr_mount_filter(target_t *t) {
     return;
 
   char path[MAX_PATH_LEN];
-  snprintf(path, sizeof(path), "/data/app_overlay/%s/ampr_emu.index.game",
+  snprintf(path, sizeof(path), "/data/app_overlay/%s_ampr_emu.index.game",
            t->title_id);
   int fd = open(path, O_RDONLY);
   if (fd < 0) {
