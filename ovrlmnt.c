@@ -438,7 +438,10 @@ typedef struct {
   char sandbox[MAX_PATH_LEN];
   time_t next_try;
   time_t next_pid_scan;
-  char common_lib[MAX_PATH_LEN];
+  char common_lib[MAX_PATH_LEN]; /* visible <sandbox>/*/common/lib path */
+  uint64_t delayed_diag_at_ms;
+  int delayed_diag_pending;
+  int delayed_diag_done;
   int fakelib_union_mounted;
   int fakelib_merged;
   int fakelib_count;
@@ -546,6 +549,168 @@ static int find_common_lib(const char *sandbox, char *out, size_t out_len) {
   }
   closedir(dir);
   return found ? 0 : -1;
+}
+
+
+static uint64_t monotonic_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+/* mgvd removes stale AMPR-generated state files before starting a title.
+   These are auxiliary runtime indexes/logs, not files from the game image. */
+static void cleanup_ampr_state(const char *title_id) {
+  static const char *const names[] = {
+      "ampr_emu.index", "ampr_emu.index.tmp", "ampr_emu.index.bak",
+      "ampr_assets.index", "ampr_assets.index.runtime", "ampr_commands.bin",
+      NULL};
+  char path[MAX_PATH_LEN];
+
+  snprintf(path, sizeof(path), "/data/app_overlay/%s_ampr_emu.log", title_id);
+  if (unlink(path) == 0)
+    log_line("%s: removed stale AMPR log %s", title_id, path);
+  else if (errno != ENOENT)
+    log_line("%s: cannot remove stale AMPR log %s: %s", title_id, path,
+             strerror(errno));
+
+  for (int i = 0; names[i]; ++i) {
+    snprintf(path, sizeof(path), "/data/app_overlay/%s/%s", title_id,
+             names[i]);
+    if (unlink(path) == 0)
+      log_line("%s: removed stale AMPR state %s", title_id, names[i]);
+    else if (errno != ENOENT)
+      log_line("%s: cannot remove stale AMPR state %s: %s", title_id,
+               names[i], strerror(errno));
+  }
+}
+
+static void log_ampr_presence(const target_t *t, const char *when) {
+  if (!t->common_lib[0]) {
+    log_line("%s: %s: common/lib path is not available", t->title_id, when);
+    return;
+  }
+
+  char path[MAX_PATH_LEN];
+  snprintf(path, sizeof(path), "%s/libSceAmpr.sprx", t->common_lib);
+  struct stat st;
+  if (stat(path, &st) == 0) {
+    log_line("%s: %s: libSceAmpr seen by the game: %s (%lld bytes, mtime %lld)",
+             t->title_id, when, path, (long long)st.st_size,
+             (long long)st.st_mtime);
+  } else {
+    log_line("%s: %s: libSceAmpr not visible at %s: %s", t->title_id, when,
+             path, strerror(errno));
+  }
+}
+
+static uint32_t mount_text_hash(const char *text) {
+  uint32_t hash = 0x1505;
+  for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
+    hash = (hash * 33U) + *p;
+  return hash;
+}
+
+static uint32_t g_last_mount_hash;
+static int g_have_mount_hash;
+
+/* Capture the visible mount table like mgvd's diagnostics. Entries whose
+   mountpoint starts with prefix_path are always shown; otherwise common
+   payload-only mounts are filtered to keep the snapshot useful. */
+static void log_mount_snapshot(const char *when, const char *prefix_path) {
+  int capacity = getfsstat(NULL, 0, MNT_NOWAIT);
+  if (capacity < 0) {
+    log_line("mount snapshot (%s): getfsstat size query failed: %s", when,
+             strerror(errno));
+    return;
+  }
+
+  struct statfs *mounts = NULL;
+  int count = 0;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    size_t bytes = (size_t)(capacity > 0 ? capacity : 1) * sizeof(*mounts);
+    mounts = calloc(1, bytes);
+    if (!mounts) {
+      log_line("mount snapshot (%s): allocation of %zu bytes failed", when,
+               bytes);
+      return;
+    }
+    count = getfsstat(mounts, (long)bytes, MNT_NOWAIT);
+    if (count < 0) {
+      log_line("mount snapshot (%s): getfsstat failed: %s", when,
+               strerror(errno));
+      free(mounts);
+      return;
+    }
+    if (count <= capacity)
+      break;
+    free(mounts);
+    mounts = NULL;
+    capacity = count;
+  }
+  if (!mounts) {
+    log_line("mount snapshot (%s): mount table changed during enumeration",
+             when);
+    return;
+  }
+
+  size_t prefix_len = prefix_path ? strlen(prefix_path) : 0;
+  char *text = malloc(65536);
+  if (!text) {
+    free(mounts);
+    log_line("mount snapshot (%s): text buffer allocation failed", when);
+    return;
+  }
+  text[0] = '\0';
+  size_t used = 0;
+  int shown = 0;
+
+  for (int i = 0; i < count; ++i) {
+    const char *on = mounts[i].f_mntonname;
+    const char *from = mounts[i].f_mntfromname;
+    int selected = prefix_len && strncmp(on, prefix_path, prefix_len) == 0;
+
+    if (!selected) {
+      if (strstr(on, "shadow") || strstr(from, "shadow") ||
+          strstr(on, "app_overlay") || strstr(from, "app_overlay") ||
+          strstr(on, "fakelib") || strstr(from, "fakelib") ||
+          strstr(on, "backport") || strstr(from, "backport"))
+        continue;
+    }
+
+    int n = snprintf(text + used, 65536 - used, "%s on %s (%s)\n",
+                     from, on, mounts[i].f_fstypename);
+    if (n < 0 || (size_t)n >= 65536 - used)
+      break;
+    used += (size_t)n;
+    ++shown;
+  }
+
+  uint32_t hash = mount_text_hash(text);
+  int same = g_have_mount_hash && hash == g_last_mount_hash;
+  if (same) {
+    log_line("== mounts (%s): same as above (%d total, %d shown, hash %08x)",
+             when, count, shown, hash);
+  } else {
+    log_line("== mounts (%s): %d total, %d shown, hash %08x", when, count,
+             shown, hash);
+    int line_no = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(text, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+      if (line_no++ >= 64) {
+        log_line("mount snapshot (%s): further entries omitted", when);
+        break;
+      }
+      log_line("mount: %s", line);
+    }
+  }
+
+  g_last_mount_hash = hash;
+  g_have_mount_hash = 1;
+  free(text);
+  free(mounts);
 }
 
 /* mgvd's mount resolver follows a nullfs view back to its source.
