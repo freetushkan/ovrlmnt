@@ -1,66 +1,102 @@
 # ovrlmnt
 
-A PS5 localization-overlay payload based on the filesystem and mount mechanics
-reverse-engineered from the supplied `mgvd.elf`. It keeps the file-overlay
-and fakelib behaviors while omitting the HTTP server, browser UI, updater,
-installer, account/linking flows, and unrelated MGV features.
+A PS5 payload that applies per-title filesystem overlays and optional library overlays while a game is starting. It watches game-process events, prepares the mount layers for the matching title, and removes those layers when the game exits.
 
-## Runtime behavior
+## How it works
 
-The watcher scans:
+The payload watches `SceSysCore.elf` for child-process and exec events. It reads the title ID from the game process and looks for a matching title directory in one of these roots:
 
 - `/data/app_overlay`
 - `/mnt/usb0/app_overlay` through `/mnt/usb3/app_overlay`
 - `/mnt/ext0/app_overlay` and `/mnt/ext1/app_overlay`
 
-Each per-title folder is named with the title ID (for example `PPSA12345`).
-Files inside it mirror the game's `app0` tree. Optional PS5 libraries go in
-its `fakelib/` subdirectory and must have `.sprx` or `.prx` extensions.
+Only `PPSA` and `CUSA` title IDs are currently accepted.
 
-When the matching game sandbox is ready, the payload:
+When a matching game starts, the payload waits for its sandbox and builds an `app0` overlay:
 
-1. Finds the title sandbox and its inner `*/common/lib` directory.
-2. Handles `fakelib/` first:
-   - It checks the visible path with `statfs()`. When it is a `nullfs` view
-     (including a view inherited from a parent mount), it resolves the backing
-     directory using `f_mntfromname` and the suffix below `f_mntonname`. It
-     does **not** create a second `unionfs`; it copies selected `.sprx` and
-     `.prx` files into the existing layer and preserves colliding files as
-     `.mgv-orig` backups for restoration when the game exits.
-   - If no `nullfs` view is found, it mounts one `unionfs` from the title's
-     `fakelib/` directory onto the discovered `common/lib`.
-   - If the inner library path does not appear, fakelib is skipped rather than
-     mounting to a guessed path.
-3. Mounts the original `app0` at `_ovl_orig` and the localization folder at
-   `_ovl_mod`, both using `nullfs`.
-4. Builds `_ovl_tree`: localized paths point to `_ovl_mod`; all other paths
-   point to `_ovl_orig`. Relative symlinks keep the targets resolvable inside
-   the game sandbox.
-5. Mounts `_ovl_tree` over `app0`, then watches the game process/sandbox.
-6. On game exit, removes its own `app0` layers, restores any files backed up
-   in an existing library layer, or unmounts its own `unionfs`.
+1. The original game `app0` is exposed through a private `nullfs` mount.
+2. The per-title overlay directory is exposed through a second `nullfs` mount.
+3. A tree of relative symbolic links is created. Files present in the per-title directory resolve to the overlay; all other files resolve to the original game image.
+4. The generated tree is mounted over the game's `app0`.
 
-Replacement files inherit the packaged file's timestamps and are made
-readable. A top-level `fakelib/` directory is treated as library input, not as
-an `app0` directory.
+Relative links are used because they resolve from inside the game sandbox. Replacement files inherit the original file timestamps and receive readable permissions. A failed or incomplete tree is not mounted over `app0`.
 
-## Diagnostics
+### Optional library overlay
 
-Logs are written to `/data/ovrlmnt/ovrlmnt.log` and stderr. The payload logs
-which fakelib path was selected, whether it reused an existing layer or
-mounted its own, the symlink-tree counts, and mount/teardown failures.
+Place optional `.sprx` and `.prx` files in the title's `fakelib/` directory.
 
-## Reverse-engineering notes
+The payload locates the runtime-created `*/common/lib` directory. When it is already covered by a reusable `unionfs` layer, the payload places the selected libraries into that layer and saves any replaced file as a `.mgv-orig` backup. Those files are restored when the game exits. When there is no reusable layer, the payload mounts one `unionfs` layer of its own.
 
-The reverse-engineering report for the supplied `mgvd.elf` records the ELF
-metadata, the relevant function ranges, and the recovered mount/fakelib
-decision flow. It is included at
-[`docs/mgvd-elf-reverse-report.md`](docs/mgvd-elf-reverse-report.md).
+A read-only backing directory is not treated as writable: the payload tries the visible mount path when appropriate and otherwise leaves the library unchanged rather than stacking an unrelated layer.
+
+### Exit handling
+
+The payload registers a process-exit event and waits for the game to terminate. It then removes the `app0` overlay, removes its other mount layers, restores replaced library files, and clears its per-title state. The exit path uses a short plain/forced unmount sequence to avoid delaying the system's sandbox teardown.
+
+## Directory layout
+
+For a title such as `PPSA12345`, create:
+
+```text
+/data/app_overlay/
+└── PPSA12345/
+    ├── eboot.bin              # optional replacement
+    ├── sce_sys/               # optional replacement files
+    ├── other game paths...    # mirror the app0 directory structure
+    └── fakelib/
+        ├── example.sprx       # optional
+        └── another.prx        # optional
+```
+
+The title directory may live under any supported root listed above. The overlay tree mirrors paths inside the game's `app0`. Keep `fakelib/` at the title root; it is handled separately and is not exposed as an `app0` directory.
+
+## Configuration
+
+The optional configuration file is:
+
+```text
+/data/ovrlmnt/ovrlmnt.conf
+```
+
+A sample is provided in [`ovrlmnt.conf.example`](ovrlmnt.conf.example). Copy it to the path above and edit it before starting the payload.
+
+```ini
+# Enable or disable title exclusions.
+auto_block = true
+
+# Comma-, semicolon-, or space-separated title IDs to skip.
+blocked_titles = PPSA12345, CUSA67890
+```
+
+Supported settings:
+
+| Setting | Default | Description |
+|---|---:|---|
+| `auto_block` | `true` | Enables the title blocklist. |
+| `blocked_titles` | empty | Title IDs for which the payload must skip overlay application. Both `PPSAxxxxx` and `CUSAxxxxx` are accepted. |
+
+You can also repeat the singular key:
+
+```ini
+blocked_title = PPSA12345
+blocked_title = CUSA67890
+```
+
+**Automatic blocking only skips this payload's overlay for the listed title IDs. It does not prevent the game from launching or change the console's process state.** Set `auto_block = false` to ignore the list. The configuration is read once at payload startup; restart the payload after editing it.
+
+If the configuration file is absent, the payload uses defaults: automatic blocking enabled, with an empty list.
+
+## Logs and status
+
+- Main log: `/data/ovrlmnt/ovrlmnt.log`
+- Shared app-overlay log: `/data/app_overlay/appoverlay.log`
+- Per-title status and diagnostic files: `/data/app_overlay/running_<TITLE_ID>.txt` and `/data/app_overlay/diag_<TITLE_ID>.txt`
+
+The logs include process detection, selected title directories, mount results, overlay-tree counts, library-layer decisions, and teardown errors.
 
 ## Build
 
-The project is built with the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk).
-Set `PS5_PAYLOAD_SDK` to the SDK installation directory and use its CMake wrapper:
+The project uses the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk).
 
 ```sh
 export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
@@ -72,14 +108,10 @@ export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 cmake --build build --parallel
 ```
 
-The build produces `build/ovrlmnt.elf`. The `kernel_sys` library is linked for
-PS5 mount and process-inspection interfaces.
+The build produces `build/ovrlmnt.elf`. The `kernel_sys` library provides the PS5 mount and process-inspection interfaces used by the payload.
 
 ## GitHub Actions
 
-The workflow in `.github/workflows/build.yml` builds the ELF on pushes, pull
-requests and manual runs. It uploads the resulting `ovrlmnt.elf` as the
-`ovrlmnt-ps5` workflow artifact.
+The workflow in `.github/workflows/build.yml` builds the ELF on pushes, pull requests, and manual runs. It uploads `ovrlmnt.elf` as the `ovrlmnt-ps5` artifact.
 
-**CI success confirms compilation only.** Runtime behavior still needs to be
-tested on the PS5.
+A successful CI run verifies compilation and ELF packaging. It does not replace runtime validation on a PS5.
