@@ -45,6 +45,7 @@
 #include <sys/event.h>
 #include <sys/mount.h>
 #include <sys/param.h>
+#include <sys/proc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -102,6 +103,7 @@
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_quiet = 0;
+static int g_no_fakelib = 0;
 
 static const char *const g_roots[] = {
     "/data/app_overlay",    "/mnt/usb0/app_overlay", "/mnt/usb1/app_overlay",
@@ -643,6 +645,7 @@ typedef struct {
   int mounted;
   int fakelib_union;
   int fakelib_merged;
+  int watch_started;
   char fakelib_layer[MAX_PATH_LEN];
   pid_t pid;
   char sandbox[MAX_PATH_LEN];
@@ -785,52 +788,83 @@ static int find_sandbox_for(const char *title_id, char *out, size_t out_len) {
   return 0;
 }
 
-static pid_t find_game_pid(void) {
+/*
+ * The PS5 Payload SDK's sysctl sample walks KERN_PROC_PROC records by
+ * ki_structsize. Do not treat the result as a flat sizeof(kinfo_proc) array:
+ * the kernel controls the record stride.
+ */
+static pid_t find_pid_by_comm(const char *comm) {
+  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
   size_t len = 0;
-  if (sysctlbyname("kern.proc.all", NULL, &len, NULL, 0) != 0 || len == 0)
+  log_line("process scan started: %s", comm);
+  if (sysctl(mib, (unsigned int)IOV_COUNT(mib), NULL, &len, NULL, 0) != 0) {
+    log_line("sysctl(KERN_PROC_PROC) size query for %s failed: %s", comm,
+             strerror(errno));
     return -1;
+  }
+  if (len < sizeof(struct kinfo_proc)) {
+    log_line("sysctl(KERN_PROC_PROC) returned an invalid size for %s: %zu",
+             comm, len);
+    return -1;
+  }
+
   char *buf = malloc(len);
-  if (!buf)
+  if (!buf) {
+    log_line("process list allocation (%zu bytes) failed: %s", len,
+             strerror(errno));
     return -1;
-  if (sysctlbyname("kern.proc.all", buf, &len, NULL, 0) != 0) {
+  }
+
+  size_t actual_len = len;
+  if (sysctl(mib, (unsigned int)IOV_COUNT(mib), buf, &actual_len, NULL, 0) !=
+      0) {
+    log_line("sysctl(KERN_PROC_PROC) read for %s failed: %s", comm,
+             strerror(errno));
     free(buf);
     return -1;
   }
+
+  log_line("process scan %s: received %zu bytes", comm, actual_len);
   pid_t found = -1;
-  size_t count = len / sizeof(struct kinfo_proc);
-  struct kinfo_proc *kp = (struct kinfo_proc *)buf;
-  for (size_t i = 0; i < count; ++i) {
-    if (strncmp(kp[i].ki_comm, "eboot.bin", 9) == 0) {
-      found = kp[i].ki_pid;
+  size_t offset = 0;
+  while (offset < actual_len) {
+    size_t remaining = actual_len - offset;
+    if (remaining < sizeof(int)) {
+      log_line("process list for %s ends with a truncated record size", comm);
       break;
     }
+
+    int record_size = 0;
+    memcpy(&record_size, buf + offset, sizeof(record_size));
+    if (record_size < (int)sizeof(struct kinfo_proc) ||
+        (size_t)record_size > remaining) {
+      log_line("process list for %s has invalid record size %d (remaining %zu)",
+               comm, record_size, remaining);
+      break;
+    }
+
+    const struct kinfo_proc *kp =
+        (const struct kinfo_proc *)(const void *)(buf + offset);
+    if (strcmp(kp->ki_comm, comm) == 0) {
+      found = kp->ki_pid;
+      break;
+    }
+    offset += (size_t)record_size;
   }
+
   free(buf);
+  if (found < 0)
+    log_line("process %s not found in KERN_PROC_PROC (%zu bytes scanned)",
+             comm, offset);
+  else
+    log_line("process %s found: pid %d", comm, (int)found);
   return found;
 }
 
+static pid_t find_game_pid(void) { return find_pid_by_comm("eboot.bin"); }
+
 static pid_t find_syscore_pid(void) {
-  size_t len = 0;
-  if (sysctlbyname("kern.proc.all", NULL, &len, NULL, 0) != 0 || len == 0)
-    return -1;
-  char *buf = malloc(len);
-  if (!buf)
-    return -1;
-  if (sysctlbyname("kern.proc.all", buf, &len, NULL, 0) != 0) {
-    free(buf);
-    return -1;
-  }
-  pid_t found = -1;
-  size_t count = len / sizeof(struct kinfo_proc);
-  struct kinfo_proc *kp = (struct kinfo_proc *)buf;
-  for (size_t i = 0; i < count; ++i) {
-    if (strncmp(kp[i].ki_comm, "SceSysCore.elf", 14) == 0) {
-      found = kp[i].ki_pid;
-      break;
-    }
-  }
-  free(buf);
-  return found;
+  return find_pid_by_comm("SceSysCore.elf");
 }
 
 /* 0 = exited, 1 = still running (timeout), -1 = kqueue unavailable */
@@ -955,8 +989,13 @@ static int mount_target(target_t *t, const char *sandbox) {
   t->fakelib_union = 0;
   t->fakelib_layer[0] = '\0';
   t->common_lib[0] = '\0';
-  int fakelib_rc = mount_fakelib(t->title_id, t->overlay, sandbox, t->common_lib,
-                                 sizeof(t->common_lib), &t->fakelib_merged);
+  int fakelib_rc = 0;
+  if (g_no_fakelib) {
+    log_line("%s: fakelib disabled by --no-fakelib", t->title_id);
+  } else {
+    fakelib_rc = mount_fakelib(t->title_id, t->overlay, sandbox, t->common_lib,
+                               sizeof(t->common_lib), &t->fakelib_merged);
+  }
   if (fakelib_rc == 0 && t->common_lib[0] && !t->fakelib_merged &&
       is_mounted(t->common_lib, "unionfs"))
     t->fakelib_union = 1;
@@ -1046,13 +1085,23 @@ static void tick(void) {
       }
       t->next_try = 0;
       t->pid = find_game_pid();
-      if (t->pid > 0)
+      if (t->pid > 0) {
+        log_line("%s: watching eboot.bin pid %d", t->title_id, t->pid);
         note("%s: watching pid %d", t->title_id, t->pid);
+      } else {
+        log_line("%s: eboot.bin not found; will also watch sandbox lifetime",
+                 t->title_id);
+      }
       continue;
     }
 
     int gone = 0;
     if (t->pid > 0) {
+      if (!t->watch_started) {
+        log_line("%s: entering kqueue exit watcher for pid %d", t->title_id,
+                 t->pid);
+        t->watch_started = 1;
+      }
       int r = watch_pid(t->pid, POLL_INTERVAL_MS);
       if (r == 0)
         gone = 1;
@@ -1089,6 +1138,8 @@ int main(int argc, char **argv) {
       list = 1;
     else if (!strcmp(argv[i], "--quiet"))
       g_quiet = 1;
+    else if (!strcmp(argv[i], "--no-fakelib"))
+      g_no_fakelib = 1;
   }
 
   signal(SIGINT, handle_signal);
