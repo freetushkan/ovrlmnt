@@ -1,5 +1,5 @@
 /*
- * ovrlmnt — app overlay.
+ * ovrlmnt — app0 localization overlay.
  *
  *   /mnt/sandbox/PPSA12345_000/app0          real game PFS
  *   /mnt/sandbox/PPSA12345_000/_ovl_orig     nullfs of app0, taken BEFORE covering it
@@ -17,19 +17,11 @@
  * the jailed game, which is why a tree built inside /data/app_overlay does not
  * take effect even when nmount() returns 0.
  *
- * fakelib/ is not part of the app0 tree. If <overlay>/fakelib exists it is
- * unionfs'd onto <sandbox>/<child>/common/lib (libSceAmpr.sprx and friends).
- * A second unionfs is never stacked: if one is already there, the libraries
- * are linked into that upper layer instead. AMPR reads the package by block
- * map and ignores a pure app0 overlay; without this step asset mods do nothing.
- *
  * A mod file that replaces a packaged file gets the original's atime/mtime
  * (utimes) and is forced to at least 0444 (dirs 0555). The tree is mounted
  * only when there is at least one mod link and zero errors.
  *
- * Teardown order, the moment the game pid exits: app0, our fakelib union,
- * _ovl_mod, _ovl_orig. Anything left on app0 pins the game PFS and
- * SceShellCore abort()s.
+ * Teardown order after the game exits: app0, _ovl_mod, _ovl_orig.
  */
 
 #include <dirent.h>
@@ -56,18 +48,6 @@
 
 #define MAX_PATH_LEN 1024
 #define JOINED_PATH_LEN 2048
-#define MAX_FAKELIB_FILES 64
-#define MAX_LIB_NAME 128
-
-typedef struct {
-  char name[MAX_LIB_NAME];
-  int had_original;
-  dev_t installed_dev;
-  ino_t installed_ino;
-  dev_t original_dev;
-  ino_t original_ino;
-} fakelib_record_t;
-
 #ifndef SANDBOX_ROOT
 #define SANDBOX_ROOT "/mnt/sandbox"
 #endif
@@ -92,10 +72,6 @@ typedef struct {
 #ifndef UNMOUNT_RETRY_MS
 #define UNMOUNT_RETRY_MS 50
 #endif
-#ifndef COMMON_LIB_WAIT_MS
-#define COMMON_LIB_WAIT_MS 2000
-#endif
-
 #define ORIG_NAME "_ovl_orig"
 #define MOD_NAME "_ovl_mod"
 #define TREE_NAME "_ovl_tree"
@@ -308,9 +284,8 @@ static void join3(char *out, size_t n, const char *a, const char *rel,
     snprintf(out, n, "%s", a);
 }
 
-/* Walk _ovl_orig (game) and the overlay dir (mods). A name present only in
-   the game links at _ovl_orig; anything the mod has links at _ovl_mod.
-   fakelib is never part of app0 — it is unionfs'd onto common/lib. */
+/* Walk the original game tree and the localization directory. Each path
+   resolves to the localized file when one exists, otherwise to the original. */
 static void link_tree(const char *orig, const char *overlay, const char *tree,
                       const char *rel, int depth, tree_stats_t *st) {
   char orig_dir[MAX_PATH_LEN], mod_dir[MAX_PATH_LEN], tree_dir[MAX_PATH_LEN];
@@ -442,303 +417,14 @@ static int tear_down(const char *title_id, const char *path) {
   return -1;
 }
 
-/* Locate the game's system-library directory under its sandbox. */
-static int find_common_lib(const char *sandbox, char *out, size_t out_len) {
-  DIR *dir = opendir(sandbox);
-  if (!dir)
-    return -1;
-  struct dirent *entry;
-  int found = -1;
-  while ((entry = readdir(dir)) != NULL) {
-    if (entry->d_name[0] == '.')
-      continue;
-    if (!strncmp(entry->d_name, "_ovl_", 5))
-      continue;
-    char candidate[MAX_PATH_LEN];
-    snprintf(candidate, sizeof(candidate), "%s/%s/common/lib", sandbox,
-             entry->d_name);
-    if (!dir_exists(candidate))
-      continue;
-    snprintf(out, out_len, "%s", candidate);
-    found = 0;
-    break;
-  }
-  closedir(dir);
-  return found;
-}
-
-static int find_common_lib_wait(const char *sandbox, char *out, size_t out_len) {
-  int waited = 0;
-  while (waited <= COMMON_LIB_WAIT_MS) {
-    if (find_common_lib(sandbox, out, out_len) == 0)
-      return 0;
-    usleep(50 * 1000);
-    waited += 50;
-  }
-  log_line("fakelib: no <sandbox>/*/common/lib after %d ms", waited);
-  return -1;
-}
-
-/* Upper directory of a unionfs sitting on `on`. f_mntfromname is often
-   "<above>:/actual/upper". Returns 0 and fills `upper`. */
-static int existing_union_upper(const char *on, char *upper, size_t upper_len) {
-  struct statfs layer;
-  if (!find_layer(on, &layer))
-    return 0;
-  if (strcmp(layer.f_fstypename, "unionfs") != 0)
-    return 0;
-  const char *from = layer.f_mntfromname;
-  if (from[0] == '<') {
-    const char *colon = strchr(from, ':');
-    if (colon && colon[1])
-      from = colon + 1;
-  }
-  snprintf(upper, upper_len, "%s", from);
-  return 1;
-}
-
-static int copy_file(const char *src, const char *dst) {
-  int in = open(src, O_RDONLY);
-  if (in < 0)
-    return -1;
-  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (out < 0) {
-    close(in);
-    return -1;
-  }
-  char buf[65536];
-  ssize_t n;
-  int rc = 0;
-  while ((n = read(in, buf, sizeof(buf))) > 0) {
-    ssize_t off = 0;
-    while (off < n) {
-      ssize_t w = write(out, buf + off, (size_t)(n - off));
-      if (w < 0) {
-        rc = -1;
-        break;
-      }
-      off += w;
-    }
-    if (rc != 0)
-      break;
-  }
-  if (n < 0)
-    rc = -1;
-  close(in);
-  close(out);
-  return rc;
-}
-
-/* Place a library into the active upper layer. Existing files are backed up
-   and restored when the game exits. */
-/*
- * Return 0 when a new replacement was installed, 1 when the exact same
- * source is already present, or -1 on failure. The record identifies the
- * installed inode and any original file moved aside for restoration.
- */
-/*
- * Return 0 when a replacement is installed by this payload, 1 when the
- * requested file is already present without a pending backup, or -1 on
- * failure. Preserve and recover backups left by an interrupted prior run.
- */
-static int place_lib(const char *layer, const char *src, const char *name,
-                     fakelib_record_t *record) {
-  char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
-  struct stat source_st, dest_st, backup_st;
-  snprintf(dst, sizeof(dst), "%s/%s", layer, name);
-  snprintf(bak, sizeof(bak), "%s.ovrlmnt-orig", dst);
-
-  if (lstat(src, &source_st) != 0) {
-    log_line("fakelib: source %s is unavailable: %s", src, strerror(errno));
-    return -1;
-  }
-
-  int dst_exists = lstat(dst, &dest_st) == 0;
-  int dst_errno = dst_exists ? 0 : errno;
-  int backup_exists = lstat(bak, &backup_st) == 0;
-  int backup_errno = backup_exists ? 0 : errno;
-
-  if (!backup_exists && backup_errno != ENOENT) {
-    log_line("fakelib: inspect %s failed: %s", bak, strerror(backup_errno));
-    return -1;
-  }
-
-  if (backup_exists) {
-    if (dst_exists && source_st.st_dev == dest_st.st_dev &&
-        source_st.st_ino == dest_st.st_ino) {
-      memset(record, 0, sizeof(*record));
-      strlcpy(record->name, name, sizeof(record->name));
-      record->had_original = 1;
-      record->original_dev = backup_st.st_dev;
-      record->original_ino = backup_st.st_ino;
-      record->installed_dev = dest_st.st_dev;
-      record->installed_ino = dest_st.st_ino;
-      log_line("fakelib: recovered pending backup for %s", dst);
-      return 0;
-    }
-    if (dst_exists) {
-      log_line("fakelib: stale backup %s conflicts with current %s; refusing "
-               "to replace it",
-               bak, dst);
-      return -1;
-    }
-    if (dst_errno != ENOENT) {
-      log_line("fakelib: inspect %s failed: %s", dst, strerror(dst_errno));
-      return -1;
-    }
-    if (rename(bak, dst) != 0) {
-      log_line("fakelib: recover %s failed: %s", dst, strerror(errno));
-      return -1;
-    }
-    if (lstat(dst, &dest_st) != 0) {
-      log_line("fakelib: inspect recovered %s failed: %s", dst,
-               strerror(errno));
-      return -1;
-    }
-    dst_exists = 1;
-    log_line("fakelib: recovered original file %s from a previous run", dst);
-  }
-
-  if (dst_exists && source_st.st_dev == dest_st.st_dev &&
-      source_st.st_ino == dest_st.st_ino) {
-    log_line("%s is already linked to this overlay", dst);
-    return 1;
-  }
-
-  memset(record, 0, sizeof(*record));
-  strlcpy(record->name, name, sizeof(record->name));
-  int backed_up = 0;
-  if (dst_exists) {
-    record->had_original = 1;
-    record->original_dev = dest_st.st_dev;
-    record->original_ino = dest_st.st_ino;
-    if (rename(dst, bak) != 0) {
-      log_line("fakelib: set aside %s failed: %s", dst, strerror(errno));
-      return -1;
-    }
-    backed_up = 1;
-  }
-
-  if (link(src, dst) != 0 && copy_file(src, dst) != 0) {
-    int saved_errno = errno;
-    unlink(dst);
-    if (backed_up && rename(bak, dst) != 0)
-      log_line("fakelib: rollback of %s failed: %s", dst, strerror(errno));
-    errno = saved_errno;
-    log_line("fakelib: %s not placed: %s", name, strerror(errno));
-    return -1;
-  }
-
-  if (lstat(dst, &dest_st) != 0) {
-    log_line("fakelib: cannot identify installed %s: %s", dst, strerror(errno));
-    unlink(dst);
-    if (backed_up)
-      rename(bak, dst);
-    return -1;
-  }
-  record->installed_dev = dest_st.st_dev;
-  record->installed_ino = dest_st.st_ino;
-  return 0;
-}
-
-static int merge_fakelib(const char *title, const char *fakelib,
-                         const char *layer,
-                         fakelib_record_t installed[MAX_FAKELIB_FILES],
-                         int *installed_count) {
-  DIR *dir = opendir(fakelib);
-  if (!dir)
-    return -1;
-  int n = 0;
-  struct dirent *entry;
-  log_line("%s: adding our fakelib files to the existing library layer (no "
-           "second unionfs)",
-           title);
-  while ((entry = readdir(dir)) != NULL) {
-    if (is_dot(entry->d_name))
-      continue;
-    if (!is_library_file(entry->d_name)) {
-      log_line("%s/%s is not a library (.sprx/.prx), skipped", fakelib,
-               entry->d_name);
-      continue;
-    }
-    if (*installed_count >= MAX_FAKELIB_FILES ||
-        strlen(entry->d_name) >= MAX_LIB_NAME) {
-      log_line("fakelib: installation list full or name too long; skipped %s",
-               entry->d_name);
-      continue;
-    }
-    char src[MAX_PATH_LEN];
-    snprintf(src, sizeof(src), "%s/%s", fakelib, entry->d_name);
-    int rc = place_lib(layer, src, entry->d_name,
-                       &installed[*installed_count]);
-    if (rc >= 0) {
-      if (rc == 0)
-        ++*installed_count;
-      ++n;
-    }
-  }
-  closedir(dir);
-  log_line("%s: fakelib merged into the existing layer %s: %d file(s)", title,
-           layer, n);
-  return n > 0 ? 0 : -1;
-}
-
-static int mount_fakelib(
-    const char *title, const char *overlay, const char *sandbox,
-    char *common_out, size_t common_len, int *merged,
-    fakelib_record_t installed[MAX_FAKELIB_FILES], int *installed_count) {
-  char fakelib[MAX_PATH_LEN];
-  snprintf(fakelib, sizeof(fakelib), "%s/fakelib", overlay);
-  *merged = 0;
-  if (!dir_exists(fakelib)) {
-    log_line("%s: no fakelib, game libs stay as they are", title);
-    return 0;
-  }
-  if (find_common_lib_wait(sandbox, common_out, common_len) != 0)
-    return -1;
-
-  char upper[MAX_PATH_LEN];
-  if (existing_union_upper(common_out, upper, sizeof(upper))) {
-    log_line("%s: fakelib: existing layer %s on the system libs, no unionfs "
-             "of ours",
-             title, upper);
-    *merged = 1;
-    return merge_fakelib(title, fakelib, upper, installed, installed_count);
-  }
-
-  log_line("%s: mounting fakelib (unionfs over the system libs)", title);
-  /* chmod the libraries the same way the original does before the mount */
-  DIR *dir = opendir(fakelib);
-  if (dir) {
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-      if (is_dot(entry->d_name) || !is_library_file(entry->d_name))
-        continue;
-      char src[MAX_PATH_LEN];
-      snprintf(src, sizeof(src), "%s/%s", fakelib, entry->d_name);
-      struct stat st;
-      if (lstat(src, &st) == 0)
-        ensure_mode(src, &st);
-    }
-    closedir(dir);
-  }
-  return mount_logged("unionfs", title, fakelib, common_out);
-}
-
 typedef struct {
   char title_id[32];
   char overlay[MAX_PATH_LEN];
   int root_index;
   int mounted;
-  int fakelib_union;
-  int fakelib_merged;
-  int fakelib_file_count;
-  fakelib_record_t fakelib_files[MAX_FAKELIB_FILES];
   int watch_started;
-  char fakelib_layer[MAX_PATH_LEN];
   pid_t pid;
   char sandbox[MAX_PATH_LEN];
-  char common_lib[MAX_PATH_LEN];
   time_t next_try;
   time_t next_pid_scan;
 } target_t;
@@ -973,8 +659,6 @@ static void paths_for(const target_t *t, char *app0, char *orig, char *mod,
   snprintf(tree, MAX_PATH_LEN, "%s/%s", t->sandbox, TREE_NAME);
 }
 
-static int restore_merged_libs(target_t *t);
-
 static int unmount_target(target_t *t, const char *reason) {
   if (!t->mounted && !t->sandbox[0])
     return 0;
@@ -984,15 +668,10 @@ static int unmount_target(target_t *t, const char *reason) {
   paths_for(t, app0, orig, mod, tree);
 
   int failed = 0;
-  if (restore_merged_libs(t) != 0)
-    failed = 1;
 
   /* Never unmount the console's original app0 PFS. Only remove layers whose
      source is one of the mountpoints created by this payload. */
   if (layer_is_ours(app0, tree) && tear_down(t->title_id, app0) != 0)
-    failed = 1;
-  if (t->fakelib_union && is_mounted(t->common_lib, "unionfs") &&
-      tear_down(t->title_id, t->common_lib) != 0)
     failed = 1;
   if (layer_is_ours(mod, t->overlay) && tear_down(t->title_id, mod) != 0)
     failed = 1;
@@ -1000,7 +679,6 @@ static int unmount_target(target_t *t, const char *reason) {
     failed = 1;
 
   if (layer_is_ours(app0, tree) ||
-      (t->fakelib_union && is_mounted(t->common_lib, "unionfs")) ||
       layer_is_ours(mod, t->overlay) || layer_is_ours(orig, app0))
     failed = 1;
 
@@ -1010,117 +688,11 @@ static int unmount_target(target_t *t, const char *reason) {
     rmdir(mod);
     rmdir(orig);
     t->mounted = 0;
-    t->fakelib_union = 0;
-    t->fakelib_merged = 0;
-    t->fakelib_file_count = 0;
     t->watch_started = 0;
     log_line("%s: released (%s)", t->title_id, reason);
   } else {
     log_line("%s: layers still mounted after %s; retaining overlay paths",
              t->title_id, reason);
-  }
-  return failed ? -1 : 0;
-}
-
-static int restore_merged_libs(target_t *t) {
-  if (!t->fakelib_merged || !t->fakelib_layer[0])
-    return 0;
-
-  int failed = 0;
-  for (int i = 0; i < t->fakelib_file_count; ++i) {
-    fakelib_record_t *record = &t->fakelib_files[i];
-    char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
-    struct stat current, backup;
-    snprintf(dst, sizeof(dst), "%s/%s", t->fakelib_layer, record->name);
-    snprintf(bak, sizeof(bak), "%s.ovrlmnt-orig", dst);
-
-    int dst_exists = lstat(dst, &current) == 0;
-    int dst_errno = dst_exists ? 0 : errno;
-    int bak_exists = lstat(bak, &backup) == 0;
-    int bak_errno = bak_exists ? 0 : errno;
-
-    if (!bak_exists && bak_errno != ENOENT) {
-      log_line("fakelib: inspect %s failed: %s", bak, strerror(bak_errno));
-      failed = 1;
-      continue;
-    }
-
-    if (record->had_original) {
-      if (!bak_exists) {
-        /* A previous cleanup attempt may already have restored this file. */
-        if (dst_exists && current.st_dev == record->original_dev &&
-            current.st_ino == record->original_ino)
-          continue;
-        log_line("fakelib: original backup for %s is missing; preserving "
-                 "current file",
-                 dst);
-        failed = 1;
-        continue;
-      }
-
-      if (dst_exists) {
-        if (current.st_dev != record->installed_dev ||
-            current.st_ino != record->installed_ino) {
-          log_line("fakelib: %s changed after overlay install; refusing to "
-                   "overwrite it",
-                   dst);
-          failed = 1;
-          continue;
-        }
-        if (unlink(dst) != 0) {
-          log_line("fakelib: remove %s failed: %s", dst, strerror(errno));
-          failed = 1;
-          continue;
-        }
-      } else if (dst_errno != ENOENT) {
-        log_line("fakelib: inspect %s failed: %s", dst, strerror(dst_errno));
-        failed = 1;
-        continue;
-      }
-
-      if (rename(bak, dst) != 0) {
-        log_line("fakelib: restore %s failed: %s", dst, strerror(errno));
-        failed = 1;
-      } else {
-        log_line("fakelib: restored %s", dst);
-      }
-    } else {
-      if (bak_exists) {
-        log_line("fakelib: unexpected backup for %s; preserving both files",
-                 dst);
-        failed = 1;
-        continue;
-      }
-      if (!dst_exists) {
-        if (dst_errno != ENOENT) {
-          log_line("fakelib: inspect %s failed: %s", dst, strerror(dst_errno));
-          failed = 1;
-        } else if (bak_errno != ENOENT) {
-          log_line("fakelib: inspect %s failed: %s", bak, strerror(bak_errno));
-          failed = 1;
-        }
-        continue;
-      }
-      if (current.st_dev != record->installed_dev ||
-          current.st_ino != record->installed_ino) {
-        log_line("fakelib: %s changed after overlay install; refusing to "
-                 "remove it",
-                 dst);
-        failed = 1;
-        continue;
-      }
-      if (unlink(dst) != 0) {
-        log_line("fakelib: remove %s failed: %s", dst, strerror(errno));
-        failed = 1;
-      } else {
-        log_line("fakelib: removed %s", dst);
-      }
-    }
-  }
-
-  if (!failed) {
-    t->fakelib_file_count = 0;
-    t->fakelib_merged = 0;
   }
   return failed ? -1 : 0;
 }
@@ -1157,25 +729,6 @@ static int mount_target(target_t *t, const char *sandbox) {
     return -1;
   }
 
-  /* fakelib first: the game resolves libSceAmpr while eboot is still mapping. */
-  t->fakelib_merged = 0;
-  t->fakelib_file_count = 0;
-  t->fakelib_union = 0;
-  t->fakelib_layer[0] = '\0';
-  t->common_lib[0] = '\0';
-  int fakelib_rc = mount_fakelib(
-      t->title_id, t->overlay, sandbox, t->common_lib, sizeof(t->common_lib),
-      &t->fakelib_merged, t->fakelib_files, &t->fakelib_file_count);
-  if (fakelib_rc != 0)
-    log_line("%s: fakelib setup failed; continuing with app0 files only",
-             t->title_id);
-  if (fakelib_rc == 0 && t->common_lib[0] && !t->fakelib_merged &&
-      is_mounted(t->common_lib, "unionfs"))
-    t->fakelib_union = 1;
-  if (t->fakelib_merged)
-    existing_union_upper(t->common_lib, t->fakelib_layer,
-                         sizeof(t->fakelib_layer));
-
   log_line("%s: mounting app0 -> _ovl_orig (nullfs)", t->title_id);
   if (mount_logged("nullfs", t->title_id, app0, orig) != 0) {
     unmount_target(t, "mount rollback");
@@ -1189,15 +742,15 @@ static int mount_target(target_t *t, const char *sandbox) {
   }
 
   rm_tree(tree);
-  log_line("%s: building the symlink tree", t->title_id);
+  log_line("%s: building app0-only localization tree", t->title_id);
   tree_stats_t st;
   memset(&st, 0, sizeof(st));
   link_tree(orig, t->overlay, tree, "", 0, &st);
   log_line("%s: tree %s: %d dirs, %d game links, %d mod links, %d errors",
            t->title_id, tree, st.dirs, st.game_links, st.mod_links, st.errors);
 
-  /* Do not cover app0 when there are no localized files. A library-only target
-     can still keep its fakelib layer. Roll back an incomplete tree. */
+  /* Do not cover app0 when there are no localized files. Roll back an
+     incomplete tree. */
   if (st.errors != 0) {
     log_line("%s: not covering app0 (mod links %d, errors %d)", t->title_id,
              st.mod_links, st.errors);
@@ -1214,8 +767,8 @@ static int mount_target(target_t *t, const char *sandbox) {
     rmdir(tree);
     rmdir(mod);
     rmdir(orig);
-    t->mounted = t->fakelib_union || t->fakelib_merged;
-    return t->mounted ? 0 : -1;
+    t->mounted = 0;
+    return -1;
   }
 
   log_line("%s: mounting the tree over app0 (nullfs)", t->title_id);
@@ -1225,16 +778,34 @@ static int mount_target(target_t *t, const char *sandbox) {
   }
 
   if (st.first_mod[0]) {
+    char link_path[MAX_PATH_LEN], link_target[MAX_PATH_LEN];
     char via_game[MAX_PATH_LEN], via_mod[MAX_PATH_LEN];
     struct stat gs, ms;
+    snprintf(link_path, sizeof(link_path), "%s/%s", tree, st.first_mod);
     snprintf(via_game, sizeof(via_game), "%s/%s", app0, st.first_mod);
     snprintf(via_mod, sizeof(via_mod), "%s/%s", t->overlay, st.first_mod);
+
+    ssize_t link_len =
+        readlink(link_path, link_target, sizeof(link_target) - 1);
+    if (link_len >= 0) {
+      link_target[link_len] = '\0';
+      if (strstr(link_target, MOD_NAME "/"))
+        log_line("%s: verify %s: MOD LINK OK -> %s", t->title_id,
+                 st.first_mod, link_target);
+      else
+        log_line("%s: verify %s: unexpected symlink target -> %s",
+                 t->title_id, st.first_mod, link_target);
+    } else {
+      log_line("%s: verify %s: readlink failed: %s", t->title_id,
+               st.first_mod, strerror(errno));
+    }
+
     if (stat(via_game, &gs) == 0 && stat(via_mod, &ms) == 0) {
-      int same_file = gs.st_dev == ms.st_dev && gs.st_ino == ms.st_ino;
-      log_line("%s: verify %s: %s (game size %lld, mod size %lld)",
-               t->title_id, st.first_mod,
-               same_file ? "OVERLAY OK" : "MISMATCH",
+      log_line("%s: visible file sizes: app0=%lld mod=%lld", t->title_id,
                (long long)gs.st_size, (long long)ms.st_size);
+    } else {
+      log_line("%s: cannot stat first replacement through app0/mod: %s",
+               t->title_id, strerror(errno));
     }
   }
 
