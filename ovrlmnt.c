@@ -480,8 +480,6 @@ typedef struct {
   char common_lib[MAX_PATH_LEN]; /* visible path to the runtime common/lib directory */
   char status_path[MAX_PATH_LEN];
   char diag_path[MAX_PATH_LEN];
-  char *ampr_mount_filter;
-  size_t ampr_mount_filter_len;
   char status_header[512];
   uint64_t started_mono_ms;
   uint64_t delayed_diag_at_ms;
@@ -492,9 +490,6 @@ typedef struct {
   int fakelib_count;
   fakelib_item_t fakelib_items[MAX_FAKELIB_FILES];
 } target_t;
-
-static void load_ampr_mount_filter(target_t *t);
-
 
 /* mgvd.elf fakelib behavior:
    - locate the game's inner <sandbox>/<runtime-child>/common/lib directory;
@@ -668,54 +663,71 @@ static uint64_t monotonic_ms(void) {
   return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-/* mgvd reads the optional per-title AMPR mount filter into memory.
-   It is used only to filter mount-path diagnostics; it is not rewritten. */
-static void load_ampr_mount_filter(target_t *t) {
-  if (t->ampr_mount_filter)
+/* Preserve the title's current common/lib/ampr_emu.index as
+   /data/app_overlay/<TITLE>/ampr_emu.index.game. The reference opens the
+   source read-only and the backup with "wb"; it does not modify the source. */
+static void backup_game_ampr_index(const target_t *t, const char *common_lib) {
+  if (!g_diag_fp || !common_lib || !common_lib[0])
     return;
 
-  char path[MAX_PATH_LEN];
-  snprintf(path, sizeof(path), "/data/app_overlay/%s_ampr_emu.index.game",
+  char source[MAX_PATH_LEN];
+  char backup[MAX_PATH_LEN];
+  snprintf(source, sizeof(source), "%s/ampr_emu.index", common_lib);
+  snprintf(backup, sizeof(backup), "/data/app_overlay/%s/ampr_emu.index.game",
            t->title_id);
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) {
-    if (errno != ENOENT)
-      log_line("%s: cannot read AMPR mount filter %s: %s", t->title_id, path,
-               strerror(errno));
+
+  FILE *in = fopen(source, "rb");
+  if (!in)
+    return;
+
+  FILE *out = fopen(backup, "wb");
+  if (!out) {
+    fclose(in);
     return;
   }
 
-  const size_t limit = 0x400000;
-  char *buffer = malloc(limit + 1);
-  if (!buffer) {
-    log_line("%s: AMPR mount filter allocation failed", t->title_id);
-    close(fd);
-    return;
-  }
-
+  char buffer[0x4000];
   size_t total = 0;
-  while (total < limit) {
-    ssize_t n = read(fd, buffer + total, limit - total);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      log_line("%s: AMPR mount filter read failed: %s", t->title_id,
-               strerror(errno));
-      free(buffer);
-      close(fd);
-      return;
-    }
+  while (total < 0x400000) {
+    size_t want = sizeof(buffer);
+    if (want > 0x400000 - total)
+      want = 0x400000 - total;
+    size_t n = fread(buffer, 1, want, in);
     if (n == 0)
       break;
-    total += (size_t)n;
+    size_t written = fwrite(buffer, 1, n, out);
+    total += written;
+    if (written != n)
+      break;
   }
-  close(fd);
 
-  buffer[total] = '\0';
-  t->ampr_mount_filter = buffer;
-  t->ampr_mount_filter_len = total;
-  log_line("%s: read AMPR mount filter %s (%zu bytes)", t->title_id, path,
-           total);
+  fclose(out);
+  fclose(in);
+  fprintf(g_diag_fp, "saved %s -> %s (%ld bytes)\n", source, backup,
+          (long)total);
+  fflush(g_diag_fp);
+}
+
+/* The original removes stale generated AMPR state with title-prefixed names
+   from the root of app_overlay. The per-title .game backup is not removed. */
+static void cleanup_ampr_state(const char *title_id) {
+  static const char *const names[] = {
+      "ampr_emu.log",
+      "ampr_emu.index",
+      "ampr_emu.index.tmp",
+      "ampr_emu.index.bak",
+      "ampr_assets.index",
+      "ampr_assets.index.runtime",
+      "ampr_commands.bin",
+      NULL,
+  };
+
+  char path[MAX_PATH_LEN];
+  for (int i = 0; names[i]; ++i) {
+    snprintf(path, sizeof(path), "/data/app_overlay/%s_%s", title_id,
+             names[i]);
+    unlink(path);
+  }
 }
 
 static void log_ampr_presence(const target_t *t, const char *when) {
@@ -737,6 +749,63 @@ static void log_ampr_presence(const target_t *t, const char *when) {
   }
 }
 
+static struct statfs *g_fsstat_cache;
+static int g_fsstat_count;
+static long g_fsstat_capacity;
+
+/* Reusable getfsstat buffer. statfs entries are 0x1d8 bytes on the target.
+   Allocate one spare entry and retry if the mount table grows while reading. */
+static int getfsstat_cached(struct statfs **out, int flags) {
+  if (!out)
+    return -1;
+  *out = NULL;
+
+  if (g_fsstat_count <= 0) {
+    g_fsstat_count = getfsstat(NULL, 0, flags);
+    if (g_fsstat_count < 0)
+      return -1;
+  }
+
+  if (g_fsstat_capacity > 0) {
+    int current =
+        getfsstat(g_fsstat_cache, g_fsstat_capacity, flags);
+    if (current < 0)
+      return -1;
+    g_fsstat_count = current;
+  }
+
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    size_t need = (size_t)g_fsstat_count * sizeof(struct statfs);
+    if (g_fsstat_cache && g_fsstat_capacity > (long)need) {
+      *out = g_fsstat_cache;
+      return g_fsstat_count;
+    }
+
+    free(g_fsstat_cache);
+    g_fsstat_cache = NULL;
+    g_fsstat_capacity = (long)(need + sizeof(struct statfs));
+    g_fsstat_cache = malloc((size_t)g_fsstat_capacity);
+    if (!g_fsstat_cache) {
+      g_fsstat_capacity = 0;
+      g_fsstat_count = 0;
+      return -1;
+    }
+
+    int current =
+        getfsstat(g_fsstat_cache, g_fsstat_capacity, flags);
+    if (current < 0) {
+      free(g_fsstat_cache);
+      g_fsstat_cache = NULL;
+      g_fsstat_capacity = 0;
+      g_fsstat_count = 0;
+      return -1;
+    }
+    g_fsstat_count = current;
+  }
+
+  return -1;
+}
+
 static uint32_t mount_text_hash(const char *text) {
   uint32_t hash = 0x1505;
   for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
@@ -751,73 +820,43 @@ static int g_have_mount_hash;
    mountpoint starts with prefix_path are always shown; otherwise common
    payload-only mounts are filtered to keep the snapshot useful. */
 static void log_mount_snapshot(const char *when, const char *prefix_path,
-                               const char *mount_filter) {
+                               const char *title_id) {
   if (!g_diag_fp)
     return;
 
-  int capacity = getfsstat(NULL, 0, MNT_NOWAIT);
-  if (capacity < 0) {
-    log_line("mount snapshot (%s): getfsstat size query failed: %s", when,
-             strerror(errno));
-    return;
-  }
-
   struct statfs *mounts = NULL;
-  int count = 0;
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    size_t bytes = (size_t)(capacity > 0 ? capacity : 1) * sizeof(*mounts);
-    mounts = calloc(1, bytes);
-    if (!mounts) {
-      log_line("mount snapshot (%s): allocation of %zu bytes failed", when,
-               bytes);
-      return;
-    }
-    count = getfsstat(mounts, (long)bytes, MNT_NOWAIT);
-    if (count < 0) {
-      log_line("mount snapshot (%s): getfsstat failed: %s", when,
-               strerror(errno));
-      free(mounts);
-      return;
-    }
-    if (count <= capacity)
-      break;
-    free(mounts);
-    mounts = NULL;
-    capacity = count;
-  }
-  if (!mounts) {
-    log_line("mount snapshot (%s): mount table changed during enumeration",
-             when);
+  int count = getfsstat_cached(&mounts, MNT_NOWAIT);
+  if (count < 0 || !mounts) {
+    log_line("mount snapshot (%s): getfsstat failed: %s", when,
+             strerror(errno));
     return;
   }
 
   size_t prefix_len = prefix_path ? strlen(prefix_path) : 0;
   char *text = malloc(65536);
-  if (!text) {
-    free(mounts);
-    log_line("mount snapshot (%s): text buffer allocation failed", when);
+  if (!text)
     return;
-  }
   text[0] = '\0';
   size_t used = 0;
   int shown = 0;
 
   for (int i = 0; i < count; ++i) {
-    const char *on = mounts[i].f_mntonname;
     const char *from = mounts[i].f_mntfromname;
-    int selected = prefix_len && strncmp(on, prefix_path, prefix_len) == 0;
-    if (!selected && mount_filter && mount_filter[0]) {
-      if (strstr(on, mount_filter) || strstr(from, mount_filter))
-        selected = 1;
-    }
+    const char *on = mounts[i].f_mntonname;
 
+    int selected = prefix_len && strncmp(on, prefix_path, prefix_len) == 0;
+    if (!selected && title_id && title_id[0])
+      selected = strstr(on, title_id) != NULL ||
+                 strstr(from, title_id) != NULL;
     if (!selected) {
-      if (strstr(on, "shadow") || strstr(from, "shadow") ||
-          strstr(on, "app_overlay") || strstr(from, "app_overlay") ||
-          strstr(on, "fakelib") || strstr(from, "fakelib") ||
-          strstr(on, "backport") || strstr(from, "backport"))
-        continue;
+      selected = strstr(from, "shadow") != NULL ||
+                 strstr(on, "shadow") != NULL ||
+                 strstr(from, "app_overlay") != NULL ||
+                 strstr(from, "fakelib") != NULL ||
+                 strstr(from, "backport") != NULL;
     }
+    if (!selected)
+      continue;
 
     int n = snprintf(text + used, 65536 - used, "%s on %s (%s)\n",
                      from, on, mounts[i].f_fstypename);
@@ -840,9 +879,7 @@ static void log_mount_snapshot(const char *when, const char *prefix_path,
   g_last_mount_hash = hash;
   g_have_mount_hash = 1;
   free(text);
-  free(mounts);
 }
-
 
 static void status_stage(target_t *t, const char *stage) {
   if (!t->status_path[0] || !stage || !stage[0])
@@ -1526,9 +1563,6 @@ static int unmount_target(target_t *t, const char *reason) {
   t->delayed_diag_at_ms = 0;
   t->pid = 0;
   t->common_lib[0] = '\0';
-  free(t->ampr_mount_filter);
-  t->ampr_mount_filter = NULL;
-  t->ampr_mount_filter_len = 0;
   log_line("%s: released (%s)", t->title_id, reason);
   if (g_diag_fp) {
     fflush(g_diag_fp);
@@ -1562,7 +1596,7 @@ static int mount_target(target_t *t, const char *sandbox) {
     status_stage(t, "sandbox found");
   }
 
-  /* AMPR index/command lifecycle is not yet proven; do not delete files by name. */
+  cleanup_ampr_state(t->title_id);
   if (prepare_fakelib(t) != 0)
     log_line("%s: fakelib preparation had errors; continuing with app0 overlay",
              t->title_id);
@@ -1672,9 +1706,9 @@ static int mount_target(target_t *t, const char *sandbox) {
   log_line("%s: overlay active on %s", t->title_id, sandbox);
   log_line("%s: applied %s -> %s", t->title_id, t->overlay, sandbox);
   status_stage(t, "right after the overlay");
-  load_ampr_mount_filter(t);
-  log_mount_snapshot("right after the overlay", t->common_lib,
-                     t->ampr_mount_filter);
+  list_directory("game app0 root (original)", orig, 200, NULL);
+  backup_game_ampr_index(t, t->common_lib);
+  log_mount_snapshot("right after the overlay", t->common_lib, t->title_id);
   log_ampr_presence(t, "right after the overlay");
   list_directory("system libs right after the overlay", t->common_lib, 200,
                  NULL);
@@ -1733,11 +1767,10 @@ static void tick(void) {
     if (t->pid > 0 && t->delayed_diag_pending &&
         monotonic_ms() >= t->delayed_diag_at_ms) {
       status_stage(t, "game running, taking the 1.5 s snapshot");
-      log_mount_snapshot("1.5 s after start", t->common_lib,
-                         t->ampr_mount_filter);
+      log_mount_snapshot("1.5 s after start", t->common_lib, t->title_id);
       log_ampr_presence(t, "1.5 s after start");
-      list_directory("system libs 1.5 s after start", t->common_lib, 40,
-                     "ampr");
+      list_directory("other tool's library layer, 1.5 s after start",
+                     t->common_lib, 40, NULL);
       status_stage(t, "game running with the overlay (after the 1.5 s snapshot)");
       t->delayed_diag_pending = 0;
       t->delayed_diag_done = 1;
