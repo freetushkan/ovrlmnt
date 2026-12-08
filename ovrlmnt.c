@@ -536,6 +536,11 @@ static int copy_file(const char *src, const char *dst) {
  * source is already present, or -1 on failure. The record identifies the
  * installed inode and any original file moved aside for restoration.
  */
+/*
+ * Return 0 when a replacement is installed by this payload, 1 when the
+ * requested file is already present without a pending backup, or -1 on
+ * failure. Preserve and recover backups left by an interrupted prior run.
+ */
 static int place_lib(const char *layer, const char *src, const char *name,
                      fakelib_record_t *record) {
   char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
@@ -547,8 +552,54 @@ static int place_lib(const char *layer, const char *src, const char *name,
     log_line("fakelib: source %s is unavailable: %s", src, strerror(errno));
     return -1;
   }
-  if (lstat(dst, &dest_st) == 0 &&
-      source_st.st_dev == dest_st.st_dev &&
+
+  int dst_exists = lstat(dst, &dest_st) == 0;
+  int dst_errno = dst_exists ? 0 : errno;
+  int backup_exists = lstat(bak, &backup_st) == 0;
+  int backup_errno = backup_exists ? 0 : errno;
+
+  if (!backup_exists && backup_errno != ENOENT) {
+    log_line("fakelib: inspect %s failed: %s", bak, strerror(backup_errno));
+    return -1;
+  }
+
+  if (backup_exists) {
+    if (dst_exists && source_st.st_dev == dest_st.st_dev &&
+        source_st.st_ino == dest_st.st_ino) {
+      memset(record, 0, sizeof(*record));
+      strlcpy(record->name, name, sizeof(record->name));
+      record->had_original = 1;
+      record->original_dev = backup_st.st_dev;
+      record->original_ino = backup_st.st_ino;
+      record->installed_dev = dest_st.st_dev;
+      record->installed_ino = dest_st.st_ino;
+      log_line("fakelib: recovered pending backup for %s", dst);
+      return 0;
+    }
+    if (dst_exists) {
+      log_line("fakelib: stale backup %s conflicts with current %s; refusing "
+               "to replace it",
+               bak, dst);
+      return -1;
+    }
+    if (dst_errno != ENOENT) {
+      log_line("fakelib: inspect %s failed: %s", dst, strerror(dst_errno));
+      return -1;
+    }
+    if (rename(bak, dst) != 0) {
+      log_line("fakelib: recover %s failed: %s", dst, strerror(errno));
+      return -1;
+    }
+    if (lstat(dst, &dest_st) != 0) {
+      log_line("fakelib: inspect recovered %s failed: %s", dst,
+               strerror(errno));
+      return -1;
+    }
+    dst_exists = 1;
+    log_line("fakelib: recovered original file %s from a previous run", dst);
+  }
+
+  if (dst_exists && source_st.st_dev == dest_st.st_dev &&
       source_st.st_ino == dest_st.st_ino) {
     log_line("%s is already linked to this overlay", dst);
     return 1;
@@ -557,16 +608,7 @@ static int place_lib(const char *layer, const char *src, const char *name,
   memset(record, 0, sizeof(*record));
   strlcpy(record->name, name, sizeof(record->name));
   int backed_up = 0;
-  if (lstat(dst, &dest_st) == 0) {
-    if (lstat(bak, &backup_st) == 0) {
-      log_line("fakelib: backup %s already exists; refusing to overwrite it",
-               bak);
-      return -1;
-    }
-    if (errno != ENOENT) {
-      log_line("fakelib: inspect %s failed: %s", bak, strerror(errno));
-      return -1;
-    }
+  if (dst_exists) {
     record->had_original = 1;
     record->original_dev = dest_st.st_dev;
     record->original_ino = dest_st.st_ino;
@@ -575,9 +617,6 @@ static int place_lib(const char *layer, const char *src, const char *name,
       return -1;
     }
     backed_up = 1;
-  } else if (errno != ENOENT) {
-    log_line("fakelib: inspect %s failed: %s", dst, strerror(errno));
-    return -1;
   }
 
   if (link(src, dst) != 0 && copy_file(src, dst) != 0) {
