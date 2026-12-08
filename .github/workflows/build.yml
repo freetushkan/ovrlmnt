@@ -1,0 +1,60 @@
+name: Build PS5 payload
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build with PS5 Payload SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Same known-good SDK release used by freetushkan/pPlay.
+      PS5_SDK_VERSION: v0.41.1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bash clang-18 lld-18 cmake ninja-build wget
+
+      - name: Install PS5 Payload SDK
+        run: |
+          wget -nv "https://github.com/ps5-payload-dev/pacbrew-repo/releases/download/${PS5_SDK_VERSION}/ps5-payload-dev.tar.gz"
+          sudo tar -xzf ps5-payload-dev.tar.gz -C /
+          echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
+          test -x /opt/ps5-payload-sdk/bin/prospero-cmake
+          test -x /opt/ps5-payload-sdk/bin/prospero-clang
+
+      - name: Configure
+        run: |
+          "$PS5_PAYLOAD_SDK/bin/prospero-cmake" \
+            -S . \
+            -B build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)" --verbose
+
+      - name: Verify payload
+        run: |
+          test -s build/ovrlmnt.elf
+          file build/ovrlmnt.elf
+          readelf -h build/ovrlmnt.elf
+
+      - name: Upload payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ovrlmnt-ps5
+          path: build/ovrlmnt.elf
+          if-no-files-found: error
+          retention-days: 30
