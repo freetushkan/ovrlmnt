@@ -63,8 +63,8 @@
 #ifndef LOG_FILE
 #define LOG_FILE "/data/ovrlmnt/ovrlmnt.log"
 #endif
-#ifndef CONFIG_DIR
-#define CONFIG_DIR "/data/ovrlmnt"
+#ifndef LOG_DIR
+#define LOG_DIR "/data/ovrlmnt"
 #endif
 #ifndef MAX_TARGETS
 #define MAX_TARGETS 32
@@ -117,7 +117,7 @@ static void log_line(const char *fmt, ...) {
 
   fprintf(stderr, "%s\n", message);
 
-  mkdir(CONFIG_DIR, 0777);
+  mkdir(LOG_DIR, 0777);
   FILE *fp = fopen(LOG_FILE, "a");
   if (!fp)
     return;
@@ -171,8 +171,7 @@ static int layer_is_ours(const char *path, const char *from) {
   return layer_is_from(path, "nullfs", from);
 }
 
-/* nmount iovec is fstype/from/fspath plus the errmsg buffer mgvd passes.
-   flags stay 0. errmsg is what shows up in "nullfs %s -> %s FAILED". */
+/* nmount receives the filesystem type, source, mountpoint, and an error buffer. */
 static int mount_fs(const char *fstype, const char *from, const char *to,
                     char *err, size_t err_len) {
   if (err && err_len)
@@ -248,8 +247,7 @@ static void ensure_mode(const char *path, const struct stat *st) {
     log_line("chmod %s failed: %s", path, strerror(errno));
 }
 
-/* Copy the packaged file's timestamps onto the replacement. mgvd compares
-   st_atime/st_mtime and calls utimes on the mod file, not on the symlink. */
+/* Keep replacement timestamps aligned with the packaged file. */
 static void copy_times(const char *mod_path, const struct stat *orig) {
   struct timeval tv[2];
   tv[0].tv_sec = orig->st_atime;
@@ -431,8 +429,7 @@ static int tear_down(const char *title_id, const char *path) {
   return -1;
 }
 
-/* <sandbox>/<not dot, not _ovl_*>/common/lib — the game's view of system libs.
-   The child name is not fixed; mgvd scans for it (0x1f3c0). */
+/* Locate the game's system-library directory under its sandbox. */
 static int find_common_lib(const char *sandbox, char *out, size_t out_len) {
   DIR *dir = opendir(sandbox);
   if (!dir)
@@ -519,13 +516,12 @@ static int copy_file(const char *src, const char *dst) {
   return rc;
 }
 
-/* Drop one library into an upper layer that already covers common/lib.
-   Same-file (dev/ino) is left alone. A foreign file is renamed to .mgv-orig
-   so teardown can put it back. link() first, copy across devices. */
+/* Place a library into the active upper layer. Existing files are backed up
+   and restored when the game exits. */
 static int place_lib(const char *layer, const char *src, const char *name) {
   char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
   snprintf(dst, sizeof(dst), "%s/%s", layer, name);
-  snprintf(bak, sizeof(bak), "%s.mgv-orig", dst);
+  snprintf(bak, sizeof(bak), "%s.ovrlmnt-orig", dst);
   struct stat ss, ds;
   if (stat(src, &ss) == 0 && stat(dst, &ds) == 0 && ss.st_dev == ds.st_dev &&
       ss.st_ino == ds.st_ino) {
@@ -637,18 +633,6 @@ typedef struct {
 static target_t g_targets[MAX_TARGETS];
 static int g_target_count = 0;
 
-static void trim(char *s) {
-  char *start = s;
-  while (*start == ' ' || *start == '\t')
-    ++start;
-  if (start != s)
-    memmove(s, start, strlen(start) + 1);
-  size_t len = strlen(s);
-  while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
-                     s[len - 1] == '\r' || s[len - 1] == '\n'))
-    s[--len] = '\0';
-}
-
 static int looks_like_title(const char *name) {
   if (!name || strlen(name) != 9)
     return 0;
@@ -718,8 +702,7 @@ static void discover_targets(void) {
   }
 }
 
-/* Prefer the slot whose app0/sce_sys is a real directory. A sandbox entry
-   with a bare app0 and no sce_sys is the shell still creating the jail. */
+/* Wait for the matching sandbox to expose a complete app0/sce_sys tree. */
 static int find_sandbox_for(const char *title_id, char *out, size_t out_len) {
   DIR *dir = opendir(SANDBOX_ROOT);
   if (!dir)
@@ -747,7 +730,6 @@ static int find_sandbox_for(const char *title_id, char *out, size_t out_len) {
       continue; /* Wait until the game sandbox has finished creating app0. */
     if (best_index < 0 || index < best_index) {
       best_index = index;
-      best_full = 1;
       snprintf(best, sizeof(best), "%s", entry->d_name);
     }
   }
@@ -874,9 +856,8 @@ static int unmount_target(target_t *t, const char *reason) {
     return 0;
 
   char app0[MAX_PATH_LEN], orig[MAX_PATH_LEN], mod[MAX_PATH_LEN],
-      tree[MAX_PATH_LEN], fakelib[MAX_PATH_LEN];
+      tree[MAX_PATH_LEN];
   paths_for(t, app0, orig, mod, tree);
-  snprintf(fakelib, sizeof(fakelib), "%s/fakelib", t->overlay);
 
   int failed = 0;
   restore_merged_libs(t);
@@ -893,8 +874,8 @@ static int unmount_target(target_t *t, const char *reason) {
   if (layer_is_ours(orig, app0) && tear_down(t->title_id, orig) != 0)
     failed = 1;
 
-  if (layer_is_ours(app0, tree) || is_mounted(t->common_lib, "unionfs") &&
-                                      t->fakelib_union ||
+  if (layer_is_ours(app0, tree) ||
+      (t->fakelib_union && is_mounted(t->common_lib, "unionfs")) ||
       layer_is_ours(mod, t->overlay) || layer_is_ours(orig, app0))
     failed = 1;
 
@@ -929,7 +910,7 @@ static void restore_merged_libs(target_t *t) {
       continue;
     char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
     snprintf(dst, sizeof(dst), "%s/%s", t->fakelib_layer, entry->d_name);
-    snprintf(bak, sizeof(bak), "%s.mgv-orig", dst);
+    snprintf(bak, sizeof(bak), "%s.ovrlmnt-orig", dst);
     if (unlink(dst) != 0 && errno != ENOENT)
       log_line("fakelib: remove %s failed: %s", dst, strerror(errno));
     else
@@ -951,17 +932,6 @@ static int mount_target(target_t *t, const char *sandbox) {
     log_line("%s: overlay already mounted on app0", t->title_id);
     t->mounted = 1;
     return 0;
-  }
-
-  struct statfs app0_layer;
-  if (find_layer(app0, &app0_layer) &&
-      (strcmp(app0_layer.f_fstypename, "nullfs") == 0 ||
-       strcmp(app0_layer.f_fstypename, "unionfs") == 0)) {
-    log_line("%s: app0 already has an external %s layer (%s); refusing to "
-             "stack another overlay",
-             t->title_id, app0_layer.f_fstypename,
-             app0_layer.f_mntfromname);
-    return -1;
   }
 
   if (mkdir(orig, 0755) != 0 && errno != EEXIST) {
@@ -1015,8 +985,8 @@ static int mount_target(target_t *t, const char *sandbox) {
   log_line("%s: tree %s: %d dirs, %d game links, %d mod links, %d errors",
            t->title_id, tree, st.dirs, st.game_links, st.mod_links, st.errors);
 
-  /* mgvd does not cover app0 when the mod side contributed nothing (a fakelib-only
-     package still keeps the unionfs). A broken tree is rolled all the way back. */
+  /* Do not cover app0 when there are no localized files. A library-only target
+     can still keep its fakelib layer. Roll back an incomplete tree. */
   if (st.errors != 0) {
     log_line("%s: not covering app0 (mod links %d, errors %d)", t->title_id,
              st.mod_links, st.errors);
