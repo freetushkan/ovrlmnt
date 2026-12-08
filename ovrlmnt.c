@@ -1345,7 +1345,26 @@ static int find_sandbox_for(const char *title_id, char *out, size_t out_len) {
  * ki_structsize. Do not treat the result as a flat sizeof(kinfo_proc) array:
  * the kernel controls the record stride.
  */
-static pid_t find_pid_by_comm(const char *comm, int verbose) {
+extern int sceKernelGetAppInfo(pid_t pid, void *info);
+
+static int process_matches_title(pid_t pid, const char *title_id) {
+  unsigned char info[0x60];
+  memset(info, 0, sizeof(info));
+  if (sceKernelGetAppInfo(pid, info) != 0)
+    return 0;
+
+  char actual[10];
+  memcpy(actual, info + 0x10, 9);
+  actual[9] = '\0';
+
+  if (strncmp(actual, "PPSA", 4) != 0 &&
+      strncmp(actual, "CUSA", 4) != 0)
+    return 0;
+  return strcmp(actual, title_id) == 0;
+}
+
+static pid_t find_pid_by_comm(const char *comm, int verbose,
+                              const char *title_id) {
   int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
   size_t len = 0;
   if (verbose)
@@ -1406,8 +1425,14 @@ static pid_t find_pid_by_comm(const char *comm, int verbose) {
     const struct kinfo_proc *kp =
         (const struct kinfo_proc *)(const void *)(buf + offset);
     if (strncmp(kp->ki_comm, comm, sizeof(kp->ki_comm)) == 0) {
-      found = kp->ki_pid;
-      break;
+      pid_t candidate = kp->ki_pid;
+      if (!title_id || process_matches_title(candidate, title_id)) {
+        found = candidate;
+        break;
+      }
+      if (verbose)
+        log_line("process %s pid %d does not belong to title %s",
+                 comm, (int)candidate, title_id);
     }
     offset += (size_t)record_size;
   }
@@ -1423,10 +1448,12 @@ static pid_t find_pid_by_comm(const char *comm, int verbose) {
   return found;
 }
 
-static pid_t find_game_pid(void) { return find_pid_by_comm("eboot.bin", 0); }
+static pid_t find_game_pid(const char *title_id) {
+  return find_pid_by_comm("eboot.bin", 0, title_id);
+}
 
 static pid_t find_syscore_pid(void) {
-  return find_pid_by_comm("SceSysCore.elf", 1);
+  return find_pid_by_comm("SceSysCore.elf", 1, NULL);
 }
 
 /* 0 = exited, 1 = still running (timeout), -1 = kqueue unavailable */
@@ -1680,7 +1707,7 @@ static void tick(void) {
       }
       t->next_try = 0;
       t->watch_started = 0;
-      t->pid = find_game_pid();
+      t->pid = find_game_pid(t->title_id);
       t->next_pid_scan = time(NULL) + 1;
       if (t->pid > 0) {
         log_line("%s: watching eboot.bin pid %d", t->title_id, t->pid);
