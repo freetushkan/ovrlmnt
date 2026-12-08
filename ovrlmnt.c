@@ -711,7 +711,7 @@ static void load_ampr_mount_filter(target_t *t) {
   }
   close(fd);
 
-  buffer[total] = '\\0';
+  buffer[total] = '\0';
   t->ampr_mount_filter = buffer;
   t->ampr_mount_filter_len = total;
   log_line("%s: read AMPR mount filter %s (%zu bytes)", t->title_id, path,
