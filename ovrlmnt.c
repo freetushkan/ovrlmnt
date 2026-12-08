@@ -660,7 +660,9 @@ static int merge_fakelib_into_existing_layer(target_t *t,
     }
 
     if (copy_file_bytes(source, destination) != 0) {
-      if (item->had_original) {
+      if (item->had_original && path_exists(backup, NULL)) {
+        if (rename(backup, destination) != 0)
+          copy_file_bytes(backup, destination);
         unlink(backup);
       }
       continue;
