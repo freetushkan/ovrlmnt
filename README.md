@@ -20,9 +20,9 @@ mounts that tree over `app0`. Files present in the localization folder replace
 the corresponding game files; all other paths continue to resolve to the
 original game content.
 
-An optional `fakelib` subdirectory can contain `.sprx` or `.prx` overrides
-for the game's `common/lib` directory. No networking, account tokens, web
-server, updater, catalog, or installer is included.
+This diagnostic build deliberately does not mount `unionfs` or modify
+`common/lib`. It isolates the `app0` localization overlay so the game-launch
+freeze can be investigated independently of library injection.
 
 The payload watches the game process and sandbox lifetime, then removes only
 the mount layers it created. Diagnostic output is written to
