@@ -409,12 +409,13 @@ static void link_tree(const char *orig, const char *overlay, const char *tree,
     ensure_mode(mod_path, &msb);
     if (rel_link(tree, rel, entry->d_name, MOD_NAME, depth, st) == 0) {
       ++st->mod_links;
-      if (!st->first_mod[0])
+      if (!st->first_mod[0]) {
         if (rel && rel[0])
           snprintf(st->first_mod, sizeof(st->first_mod), "%s/%s", rel,
                    entry->d_name);
         else
           snprintf(st->first_mod, sizeof(st->first_mod), "%s", entry->d_name);
+      }
     }
   }
   closedir(dir);
