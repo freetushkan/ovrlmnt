@@ -448,7 +448,7 @@ typedef struct {
 
 
 /* mgvd.elf fakelib behavior:
-   - locate the game's inner <sandbox>/*/common/lib directory;
+   - locate the game's inner <sandbox>/<runtime-child>/common/lib directory;
    - if another payload already mounted a layer there, merge only .sprx/.prx
      files into that existing layer and preserve collisions as .mgv-orig;
    - otherwise create one unionfs layer of our own.
