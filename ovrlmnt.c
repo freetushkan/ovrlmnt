@@ -990,6 +990,8 @@ static int release_fakelib(target_t *t) {
   }
   if (!t->fakelib_union_mounted && t->fakelib_merged)
     restore_merged_fakelib(t);
+  if (!t->fakelib_union_mounted && !t->fakelib_merged)
+    t->common_lib[0] = '\0';
   return failed ? -1 : 0;
 }
 
@@ -1231,37 +1233,46 @@ static int unmount_target(target_t *t, const char *reason) {
       tree[MAX_PATH_LEN];
   paths_for(t, app0, orig, mod, tree);
 
-  int failed = 0;
-
-  /* Never unmount the console's original app0 PFS. Only remove layers whose
-     source is one of the mountpoints created by this payload. */
+  /* Never unmount the console's original app0 PFS. Remove our visible app0
+     layer first. If it remains mounted, keep its source layers alive too:
+     tearing those down underneath the symlink tree can strand the game or
+     prevent ProcessStarter from releasing the original PFS. */
   if (layer_is_ours(app0, tree) && tear_down(t->title_id, app0) != 0)
-    failed = 1;
-  if (layer_is_ours(mod, t->overlay) && tear_down(t->title_id, mod) != 0)
-    failed = 1;
-  if (layer_is_ours(orig, app0) && tear_down(t->title_id, orig) != 0)
-    failed = 1;
+    goto retained;
+  if (layer_is_ours(app0, tree))
+    goto retained;
 
   if (release_fakelib(t) != 0)
-    failed = 1;
+    goto retained;
 
-  if (layer_is_ours(app0, tree) ||
-      layer_is_ours(mod, t->overlay) || layer_is_ours(orig, app0))
-    failed = 1;
+  if (layer_is_ours(mod, t->overlay) && tear_down(t->title_id, mod) != 0)
+    goto retained;
+  if (layer_is_ours(mod, t->overlay))
+    goto retained;
 
-  if (!failed) {
-    rm_tree(tree);
-    rmdir(tree);
-    rmdir(mod);
-    rmdir(orig);
-    t->mounted = 0;
-    t->watch_started = 0;
-    log_line("%s: released (%s)", t->title_id, reason);
-  } else {
-    log_line("%s: layers still mounted after %s; retaining overlay paths",
-             t->title_id, reason);
-  }
-  return failed ? -1 : 0;
+  if (layer_is_ours(orig, app0) && tear_down(t->title_id, orig) != 0)
+    goto retained;
+  if (layer_is_ours(orig, app0))
+    goto retained;
+
+  rm_tree(tree);
+  rmdir(tree);
+  rmdir(mod);
+  rmdir(orig);
+  t->mounted = 0;
+  t->watch_started = 0;
+  t->delayed_diag_pending = 0;
+  t->delayed_diag_done = 0;
+  t->delayed_diag_at_ms = 0;
+  t->pid = 0;
+  t->common_lib[0] = '\0';
+  log_line("%s: released (%s)", t->title_id, reason);
+  return 0;
+
+retained:
+  log_line("%s: layers still mounted after %s; retaining overlay paths",
+           t->title_id, reason);
+  return -1;
 }
 
 static int mount_target(target_t *t, const char *sandbox) {
@@ -1276,6 +1287,7 @@ static int mount_target(target_t *t, const char *sandbox) {
     return 0;
   }
 
+  cleanup_ampr_state(t->title_id);
   if (prepare_fakelib(t) != 0)
     log_line("%s: fakelib preparation had errors; continuing with app0 overlay",
              t->title_id);
@@ -1313,7 +1325,7 @@ static int mount_target(target_t *t, const char *sandbox) {
   }
 
   rm_tree(tree);
-  log_line("%s: building app0-only localization tree", t->title_id);
+  log_line("%s: building localization symlink tree", t->title_id);
   tree_stats_t st;
   memset(&st, 0, sizeof(st));
   link_tree(orig, t->overlay, tree, "", 0, &st);
@@ -1384,6 +1396,8 @@ static int mount_target(target_t *t, const char *sandbox) {
   t->mounted = 1;
   log_line("%s: overlay active on %s", t->title_id, sandbox);
   log_line("%s: applied %s -> %s", t->title_id, t->overlay, sandbox);
+  log_mount_snapshot("right after the overlay", t->common_lib);
+  log_ampr_presence(t, "right after the overlay");
   return 0;
 }
 
@@ -1416,6 +1430,8 @@ static void tick(void) {
       t->next_pid_scan = time(NULL) + 1;
       if (t->pid > 0) {
         log_line("%s: watching eboot.bin pid %d", t->title_id, t->pid);
+        t->delayed_diag_at_ms = monotonic_ms() + 1500;
+        t->delayed_diag_pending = 1;
       } else {
         log_line("%s: eboot.bin not found yet; watching sandbox lifetime",
                  t->title_id);
@@ -1427,9 +1443,19 @@ static void tick(void) {
     if (t->pid <= 0 && time(NULL) >= t->next_pid_scan) {
       t->pid = find_game_pid();
       t->next_pid_scan = time(NULL) + 1;
-      if (t->pid > 0)
+      if (t->pid > 0) {
         log_line("%s: eboot.bin appeared, watching pid %d", t->title_id,
                  t->pid);
+        t->delayed_diag_at_ms = monotonic_ms() + 1500;
+        t->delayed_diag_pending = 1;
+      }
+    }
+    if (t->pid > 0 && t->delayed_diag_pending &&
+        monotonic_ms() >= t->delayed_diag_at_ms) {
+      log_mount_snapshot("1.5 s after start", t->common_lib);
+      log_ampr_presence(t, "1.5 s after start");
+      t->delayed_diag_pending = 0;
+      t->delayed_diag_done = 1;
     }
     if (t->pid > 0) {
       if (!t->watch_started) {
