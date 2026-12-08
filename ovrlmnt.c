@@ -1039,6 +1039,12 @@ static int restore_merged_libs(target_t *t) {
     int bak_exists = lstat(bak, &backup) == 0;
     int bak_errno = bak_exists ? 0 : errno;
 
+    if (!bak_exists && bak_errno != ENOENT) {
+      log_line("fakelib: inspect %s failed: %s", bak, strerror(bak_errno));
+      failed = 1;
+      continue;
+    }
+
     if (record->had_original) {
       if (!bak_exists) {
         /* A previous cleanup attempt may already have restored this file. */
