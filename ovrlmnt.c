@@ -819,44 +819,51 @@ static int find_sandbox_for(const char *title_id, char *out, size_t out_len) {
  * ki_structsize. Do not treat the result as a flat sizeof(kinfo_proc) array:
  * the kernel controls the record stride.
  */
-static pid_t find_pid_by_comm(const char *comm) {
+static pid_t find_pid_by_comm(const char *comm, int verbose) {
   int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
   size_t len = 0;
-  log_line("process scan started: %s", comm);
+  if (verbose)
+    log_line("process scan started: %s", comm);
   if (sysctl(mib, (unsigned int)IOV_COUNT(mib), NULL, &len, NULL, 0) != 0) {
-    log_line("sysctl(KERN_PROC_PROC) size query for %s failed: %s", comm,
-             strerror(errno));
+    if (verbose)
+      log_line("sysctl(KERN_PROC_PROC) size query for %s failed: %s", comm,
+               strerror(errno));
     return -1;
   }
   if (len < sizeof(struct kinfo_proc)) {
-    log_line("sysctl(KERN_PROC_PROC) returned an invalid size for %s: %zu",
-             comm, len);
+    if (verbose)
+      log_line("sysctl(KERN_PROC_PROC) returned an invalid size for %s: %zu",
+               comm, len);
     return -1;
   }
 
   char *buf = malloc(len);
   if (!buf) {
-    log_line("process list allocation (%zu bytes) failed: %s", len,
-             strerror(errno));
+    if (verbose)
+      log_line("process list allocation (%zu bytes) failed: %s", len,
+               strerror(errno));
     return -1;
   }
 
   size_t actual_len = len;
   if (sysctl(mib, (unsigned int)IOV_COUNT(mib), buf, &actual_len, NULL, 0) !=
       0) {
-    log_line("sysctl(KERN_PROC_PROC) read for %s failed: %s", comm,
-             strerror(errno));
+    if (verbose)
+      log_line("sysctl(KERN_PROC_PROC) read for %s failed: %s", comm,
+               strerror(errno));
     free(buf);
     return -1;
   }
 
-  log_line("process scan %s: received %zu bytes", comm, actual_len);
+  if (verbose)
+    log_line("process scan %s: received %zu bytes", comm, actual_len);
   pid_t found = -1;
   size_t offset = 0;
   while (offset < actual_len) {
     size_t remaining = actual_len - offset;
     if (remaining < sizeof(int)) {
-      log_line("process list for %s ends with a truncated record size", comm);
+      if (verbose)
+        log_line("process list for %s ends with a truncated record size", comm);
       break;
     }
 
@@ -864,8 +871,9 @@ static pid_t find_pid_by_comm(const char *comm) {
     memcpy(&record_size, buf + offset, sizeof(record_size));
     if (record_size < (int)sizeof(struct kinfo_proc) ||
         (size_t)record_size > remaining) {
-      log_line("process list for %s has invalid record size %d (remaining %zu)",
-               comm, record_size, remaining);
+      if (verbose)
+        log_line("process list for %s has invalid record size %d (remaining %zu)",
+                 comm, record_size, remaining);
       break;
     }
 
@@ -879,18 +887,20 @@ static pid_t find_pid_by_comm(const char *comm) {
   }
 
   free(buf);
-  if (found < 0)
-    log_line("process %s not found in KERN_PROC_PROC (%zu bytes scanned)",
-             comm, offset);
-  else
-    log_line("process %s found: pid %d", comm, (int)found);
+  if (verbose) {
+    if (found < 0)
+      log_line("process %s not found in KERN_PROC_PROC (%zu bytes scanned)",
+               comm, offset);
+    else
+      log_line("process %s found: pid %d", comm, (int)found);
+  }
   return found;
 }
 
-static pid_t find_game_pid(void) { return find_pid_by_comm("eboot.bin"); }
+static pid_t find_game_pid(void) { return find_pid_by_comm("eboot.bin", 0); }
 
 static pid_t find_syscore_pid(void) {
-  return find_pid_by_comm("SceSysCore.elf");
+  return find_pid_by_comm("SceSysCore.elf", 1);
 }
 
 /* 0 = exited, 1 = still running (timeout), -1 = kqueue unavailable */
