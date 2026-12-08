@@ -1,5 +1,5 @@
 /*
- * ovrlmnt — app0 localization overlay.
+ * ovrlmnt — per-title app0 overlay.
  *
  *   /mnt/sandbox/PPSA12345_000/app0          real game PFS
  *   /mnt/sandbox/PPSA12345_000/_ovl_orig     nullfs of app0, taken BEFORE covering it
@@ -77,6 +77,8 @@
 #define ORIG_NAME "_ovl_orig"
 #define MOD_NAME "_ovl_mod"
 #define TREE_NAME "_ovl_tree"
+#define CONFIG_FILE "/data/ovrlmnt/ovrlmnt.conf"
+#define MAX_BLOCKED_TITLES 64
 
 #define IOV_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -104,6 +106,15 @@ static const char *const g_roots[] = {
     "/mnt/usb2/app_overlay", "/mnt/usb3/app_overlay", "/mnt/ext0/app_overlay",
     "/mnt/ext1/app_overlay", NULL,
 };
+
+typedef struct {
+  int auto_block;
+  size_t blocked_count;
+  char blocked_titles[MAX_BLOCKED_TITLES][10];
+} config_t;
+
+/* A missing config keeps the runtime enabled and leaves the blocklist empty. */
+static config_t g_config = {.auto_block = 1};
 
 static void handle_signal(int sig) {
   (void)sig;
@@ -168,6 +179,135 @@ static void notifyf(const char *fmt, ...) {
   int rc = sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
   if (rc != 0)
     log_line("notification request failed: 0x%x", rc);
+}
+
+static char *trim_text(char *text) {
+  while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n')
+    ++text;
+  char *end = text + strlen(text);
+  while (end > text &&
+         (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' ||
+          end[-1] == '\n'))
+    *--end = '\0';
+  return text;
+}
+
+static int is_supported_title_id(const char *value) {
+  if (!value || strlen(value) != 9)
+    return 0;
+  if (strncasecmp(value, "PPSA", 4) != 0 &&
+      strncasecmp(value, "CUSA", 4) != 0)
+    return 0;
+  for (int i = 4; i < 9; ++i)
+    if (value[i] < '0' || value[i] > '9')
+      return 0;
+  return 1;
+}
+
+static void add_blocked_title(const char *value) {
+  char title_id[10];
+  if (!is_supported_title_id(value)) {
+    log_line("config: ignoring invalid blocked title ID '%s'", value);
+    return;
+  }
+
+  for (size_t i = 0; i < 9; ++i) {
+    char c = value[i];
+    title_id[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+  }
+  title_id[9] = '\0';
+
+  for (size_t i = 0; i < g_config.blocked_count; ++i)
+    if (strcmp(g_config.blocked_titles[i], title_id) == 0)
+      return;
+
+  if (g_config.blocked_count >= MAX_BLOCKED_TITLES) {
+    log_line("config: blocklist limit (%d) reached", MAX_BLOCKED_TITLES);
+    return;
+  }
+
+  strlcpy(g_config.blocked_titles[g_config.blocked_count++], title_id, 10);
+}
+
+static void add_blocked_titles(char *value) {
+  char *save = NULL;
+  for (char *token = strtok_r(value, ",; \t", &save); token;
+       token = strtok_r(NULL, ",; \t", &save))
+    add_blocked_title(token);
+}
+
+static void load_config(void) {
+  memset(&g_config, 0, sizeof(g_config));
+  g_config.auto_block = 1;
+
+  FILE *fp = fopen(CONFIG_FILE, "r");
+  if (!fp) {
+    if (errno != ENOENT)
+      log_line("config: cannot open %s: %s; using defaults", CONFIG_FILE,
+               strerror(errno));
+    else
+      log_line("config: %s not found; using defaults", CONFIG_FILE);
+    return;
+  }
+
+  char line[1024];
+  int line_number = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    ++line_number;
+    char *text = trim_text(line);
+    if (!text[0] || text[0] == '#' || text[0] == ';')
+      continue;
+
+    char *separator = strchr(text, '=');
+    if (!separator) {
+      log_line("config:%d: expected key=value; ignored", line_number);
+      continue;
+    }
+    *separator++ = '\0';
+    char *key = trim_text(text);
+    char *value = trim_text(separator);
+    char *comment = strchr(value, '#');
+    if (comment) {
+      *comment = '\0';
+      value = trim_text(value);
+    }
+
+    if (strcasecmp(key, "auto_block") == 0) {
+      if (!strcasecmp(value, "1") || !strcasecmp(value, "true") ||
+          !strcasecmp(value, "yes") || !strcasecmp(value, "on")) {
+        g_config.auto_block = 1;
+      } else if (!strcasecmp(value, "0") || !strcasecmp(value, "false") ||
+                 !strcasecmp(value, "no") || !strcasecmp(value, "off")) {
+        g_config.auto_block = 0;
+      } else {
+        log_line("config:%d: invalid auto_block value '%s'; keeping %s",
+                 line_number, value, g_config.auto_block ? "true" : "false");
+      }
+    } else if (strcasecmp(key, "blocked_titles") == 0 ||
+               strcasecmp(key, "blocked_title") == 0) {
+      add_blocked_titles(value);
+    } else {
+      log_line("config:%d: unknown key '%s'; ignored", line_number, key);
+    }
+  }
+
+  if (ferror(fp))
+    log_line("config: read error in %s: %s", CONFIG_FILE, strerror(errno));
+  fclose(fp);
+
+  log_line("config loaded: auto_block=%s, %zu blocked title(s)",
+           g_config.auto_block ? "true" : "false", g_config.blocked_count);
+  for (size_t i = 0; i < g_config.blocked_count; ++i)
+    log_line("config: blocked title %s", g_config.blocked_titles[i]);
+}
+
+static int is_title_blocked(const char *title_id) {
+  if (!g_config.auto_block)
+    return 0;
+  for (size_t i = 0; i < g_config.blocked_count; ++i)
+    if (strcasecmp(g_config.blocked_titles[i], title_id) == 0)
+      return 1;
+  return 0;
 }
 
 static int dir_exists(const char *path) {
@@ -346,8 +486,8 @@ static void join3(char *out, size_t n, const char *a, const char *rel,
     snprintf(out, n, "%s", a);
 }
 
-/* Walk the original game tree and the localization directory. Each path
-   resolves to the localized file when one exists, otherwise to the original. */
+/* Walk the original game tree and the per-title overlay directory. Each path
+   resolves to an overlay file when one exists, otherwise to the original. */
 static void link_tree(const char *orig, const char *overlay, const char *tree,
                       const char *rel, int depth, tree_stats_t *st) {
   char orig_dir[MAX_PATH_LEN], mod_dir[MAX_PATH_LEN], tree_dir[MAX_PATH_LEN];
@@ -504,12 +644,11 @@ typedef struct {
   fakelib_item_t fakelib_items[MAX_FAKELIB_FILES];
 } target_t;
 
-/* mgvd.elf fakelib behavior:
-   - locate the game's inner <sandbox>/<runtime-child>/common/lib directory;
-   - if another payload already mounted a layer there, merge only .sprx/.prx
-     files into that existing layer and preserve collisions as .mgv-orig;
-   - otherwise create one unionfs layer of our own.
-   The server and web UI from mgvd.elf are intentionally not part of ovrlmnt. */
+/* Library overlay behavior:
+   - locate the game's runtime-created <sandbox>/<child>/common/lib directory;
+   - if another payload already mounted a layer there, merge .sprx/.prx files
+     into that layer and preserve collisions as .mgv-orig;
+   - otherwise create one unionfs layer owned by this payload. */
 
 static int copy_file_bytes(const char *src, const char *dst) {
   int in_fd = -1, out_fd = -1;
@@ -569,8 +708,8 @@ static int copy_file_bytes(const char *src, const char *dst) {
   return 0;
 }
 
-/* The reference creates copied .mgv-orig backups exclusively.
-   Never truncate a pre-existing backup: it may be the only original file. */
+/* Create copied .mgv-orig backups exclusively. Never truncate a pre-existing
+   backup: it may be the only surviving copy of the original file. */
 static int find_common_lib(const char *sandbox, char *out, size_t out_len) {
   DIR *dir = opendir(sandbox);
   if (!dir)
@@ -605,8 +744,7 @@ static uint64_t monotonic_ms(void) {
 }
 
 /* Preserve the title's current common/lib/ampr_emu.index as
-   /data/app_overlay/<TITLE>/ampr_emu.index.game. The reference opens the
-   source read-only and the backup with "wb"; it does not modify the source. */
+   /data/app_overlay/<TITLE>/ampr_emu.index.game. The source is opened read-only and is never modified. */
 static void backup_game_ampr_index(const target_t *t, const char *orig) {
   if (!orig || !orig[0])
     return;
@@ -749,7 +887,7 @@ static int getfsstat_cached(struct statfs **out, int flags) {
 static uint32_t g_last_mount_hash;
 static int g_have_mount_hash;
 
-/* The reference builds the whole snapshot in a 64 KiB heap block and flushes
+/* The overlay manager builds the whole snapshot in a 64 KiB heap block and flushes
    it with a single fprintf straight to appoverlay.log (0x204f6-0x20623),
    followed by free + fflush + fsync. It never passes through the log message
    buffer, so nothing is truncated, and a repeated table collapses into one
@@ -811,7 +949,7 @@ static void log_mount_snapshot(const char *when, const char *prefix_path,
     if (!selected)
       continue;
 
-    /* The reference keeps appending while at least 1 KiB is left. */
+    /* Keep appending entries while at least 1 KiB remains in the buffer. */
     if (used + 0x400 >= 0x10000)
       break;
 
@@ -941,12 +1079,9 @@ static void list_directory(const char *label, const char *path,
   log_line("%s: %d matching entr(y/ies), %d displayed", label, matched, shown);
 }
 
-/* mgvd finds a foreign library layer by looking for a unionfs mounted
-   exactly on common/lib (0x1dff0-0x1e0f1): f_fstypename must be "unionfs",
-   f_mntonname must equal the visible path, the source loses an "<above>:"
-   prefix, must start with /data/ or /user/data/, and must not live under
-   /app_overlay/ (that is our own fakelib). The source plus the suffix below
-   the mountpoint is then checked to be a directory. Never a second unionfs. */
+/* Resolve a pre-existing unionfs layer on common/lib. Ignore sources outside
+   the supported writable data roots and never stack a second unionfs over a
+   layer that can be reused. */
 static int resolve_foreign_layer_path(const char *path, char *out,
                                       size_t out_len) {
   struct statfs fs;
@@ -976,7 +1111,7 @@ static void restore_merged_fakelib(target_t *t) {
      destination is unlinked first (0x1eee0), and only then, when the entry
      carries a backup flag, the .mgv-orig is renamed back (0x1ef38-0x1ef65).
      A failed rename is reported and the loop moves on; there is no copy
-     fallback in the reference. */
+     fallback in the overlay manager. */
   for (int i = 0; i < t->fakelib_count; ++i) {
     fakelib_item_t *item = &t->fakelib_items[i];
     if (!item->installed)
@@ -1113,7 +1248,7 @@ static int merge_fakelib_into_existing_layer(target_t *t,
   int failed = 0;
   int seen = 0;
 
-  /* 0x1e158/0x1e26e: the reference walks at most 8 directory entries. */
+  /* Limit the library scan to the first eight directory entries. */
   while ((entry = readdir(dir)) != NULL && seen < 8) {
     if (is_dot(entry->d_name))
       continue;
@@ -1161,8 +1296,8 @@ static int prepare_fakelib(target_t *t) {
 
   char common_lib[MAX_PATH_LEN] = {0};
   int waited_ms = 0;
-  /* The reference waits for the runtime-created child/common/lib path rather
-     than assuming that the inner sandbox directory name is fixed. */
+  /* Wait for the runtime-created child/common/lib path; do not assume that its
+     inner sandbox directory name is fixed. */
   while (!g_stop && waited_ms <= 15000) {
     if (find_common_lib(t->sandbox, common_lib, sizeof(common_lib)) == 0)
       break;
@@ -1443,8 +1578,8 @@ static pid_t find_syscore_pid(void) {
   return find_pid_by_comm("SceSysCore.elf", 1);
 }
 
-/* Register one NOTE_EXIT event. The reference waits 1.5 s for its
-   post-launch diagnostics, then blocks indefinitely for the exit event. */
+/* Register one NOTE_EXIT event. Capture post-launch diagnostics after 1.5 s,
+   then wait indefinitely for the process-exit event. */
 static int watch_game_process(target_t *t, pid_t pid, int *exit_status,
                               uint64_t *elapsed_ms) {
   int kq = kqueue();
@@ -1646,7 +1781,7 @@ static int mount_target(target_t *t, const char *sandbox) {
     return -1;
   }
 
-  /* The reference does not abort on a failed mount: every failure jumps to the
+  /* The overlay manager does not abort on a failed mount: every failure jumps to the
      shared report at 0x1e7d0 (app0 -> _ovl_orig at 0x1e59d, the mod mount at
      0x1e610, the tree gates at 0x1e699/0x1e6a6, the tree mount at 0x1f01a).
      The remaining mounts are skipped, but the eboot.bin probe, the app0
@@ -1672,7 +1807,7 @@ static int mount_target(target_t *t, const char *sandbox) {
                t->title_id);
     } else {
       rm_tree(tree);
-      log_line("%s: building localization symlink tree", t->title_id);
+      log_line("%s: building app0 overlay tree", t->title_id);
       link_tree(orig, t->overlay, tree, "", 0, &st);
       log_line("%s: tree %s: %d dirs, %d game links, %d mod links, %d errors",
                t->title_id, tree, st.dirs, st.game_links, st.mod_links,
@@ -1738,7 +1873,7 @@ static int mount_target(target_t *t, const char *sandbox) {
      mount returned 0, app0 otherwise. The same root feeds the "game app0 root
      (original)" listing at 0x1e8da, and the index backup at 0x1e8f4 runs only
      when the app0 -> _ovl_orig mount succeeded (gate at 0x1e8f0). */
-  /* The reference prints this summary straight to the diagnostic stream and
+  /* The overlay manager prints this summary straight to the diagnostic stream and
      only when that stream is open (gate at 0x1e7de, fprintf at 0x1e812);
      it is not routed through the stage logger. */
   if (g_diag_fp) {
@@ -1771,7 +1906,7 @@ static int mount_target(target_t *t, const char *sandbox) {
   list_directory("system libs right after the overlay", t->common_lib, 200,
                  NULL);
 
-  /* The reference leaves a partially mounted stack in place and relies on the
+  /* The overlay manager leaves a partially mounted stack in place and relies on the
      later teardown. The port still rolls back here so a failed attempt does not
      block the next one through the stale-mount guard above. */
   if (!tree_ok) {
@@ -1824,10 +1959,17 @@ static int register_syscore_watcher(pid_t syscore_pid) {
 }
 
 static void handle_game_exec(pid_t game_pid, const char *title_id) {
+  if (is_title_blocked(title_id)) {
+    log_line("%s (pid %d): auto-blocked by config; no overlay will be applied",
+             title_id, (int)game_pid);
+    notifyf("App Overlay: %s - skipped by blocklist", title_id);
+    return;
+  }
+
   discover_targets();
   int index = target_index(title_id);
   if (index < 0) {
-    log_line("%s (pid %d): no localization directory found", title_id,
+    log_line("%s (pid %d): no per-title overlay directory found", title_id,
              (int)game_pid);
     return;
   }
@@ -1957,6 +2099,8 @@ int main(void) {
   signal(SIGTERM, handle_signal);
   signal(SIGHUP, handle_signal);
 
+  mkdir(LOG_DIR, 0777);
+  load_config();
   discover_targets();
   pid_t syscore = find_syscore_pid();
   if (syscore <= 0) {
