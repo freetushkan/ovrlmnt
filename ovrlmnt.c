@@ -83,6 +83,18 @@
 #ifndef MNT_FORCE
 #define MNT_FORCE 0x0000000000080000ULL
 #endif
+#ifndef NOTE_FORK
+#define NOTE_FORK 0x40000000
+#endif
+#ifndef NOTE_EXEC
+#define NOTE_EXEC 0x20000000
+#endif
+#ifndef NOTE_TRACK
+#define NOTE_TRACK 0x00000001
+#endif
+#ifndef NOTE_CHILD
+#define NOTE_CHILD 0x00000004
+#endif
 
 static volatile sig_atomic_t g_stop = 0;
 static FILE *g_diag_fp = NULL;
@@ -485,6 +497,7 @@ typedef struct {
   int fakelib_union_mounted;
   int fakelib_merged;
   int fakelib_count;
+  int mod_file_count;
   fakelib_item_t fakelib_items[MAX_FAKELIB_FILES];
 } target_t;
 
@@ -1380,24 +1393,22 @@ static int find_sandbox_for(const char *title_id, char *out, size_t out_len) {
  */
 extern int sceKernelGetAppInfo(pid_t pid, void *info);
 
-static int process_matches_title(pid_t pid, const char *title_id) {
+static int get_process_title_id(pid_t pid, char title_id[10]) {
   unsigned char info[0x60];
   memset(info, 0, sizeof(info));
   if (sceKernelGetAppInfo(pid, info) != 0)
-    return 0;
+    return -1;
 
-  char actual[10];
-  memcpy(actual, info + 0x10, 9);
-  actual[9] = '\0';
+  memcpy(title_id, info + 0x10, 9);
+  title_id[9] = '\0';
 
-  if (strncmp(actual, "PPSA", 4) != 0 &&
-      strncmp(actual, "CUSA", 4) != 0)
-    return 0;
-  return strcmp(actual, title_id) == 0;
+  if (strncmp(title_id, "PPSA", 4) != 0 &&
+      strncmp(title_id, "CUSA", 4) != 0)
+    return -1;
+  return 0;
 }
 
-static pid_t find_pid_by_comm(const char *comm, int verbose,
-                              const char *title_id) {
+static pid_t find_pid_by_comm(const char *comm, int verbose) {
   int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
   size_t len = 0;
   if (verbose)
@@ -1459,13 +1470,8 @@ static pid_t find_pid_by_comm(const char *comm, int verbose,
         (const struct kinfo_proc *)(const void *)(buf + offset);
     if (strncmp(kp->ki_comm, comm, sizeof(kp->ki_comm)) == 0) {
       pid_t candidate = kp->ki_pid;
-      if (!title_id || process_matches_title(candidate, title_id)) {
-        found = candidate;
-        break;
-      }
-      if (verbose)
-        log_line("process %s pid %d does not belong to title %s",
-                 comm, (int)candidate, title_id);
+      found = candidate;
+      break;
     }
     offset += (size_t)record_size;
   }
@@ -1481,12 +1487,8 @@ static pid_t find_pid_by_comm(const char *comm, int verbose,
   return found;
 }
 
-static pid_t find_game_pid(const char *title_id) {
-  return find_pid_by_comm("eboot.bin", 0, title_id);
-}
-
 static pid_t find_syscore_pid(void) {
-  return find_pid_by_comm("SceSysCore.elf", 1, NULL);
+  return find_pid_by_comm("SceSysCore.elf", 1);
 }
 
 /* Register one NOTE_EXIT event. The reference waits 1.5 s for its
@@ -1637,6 +1639,10 @@ static int unmount_target(target_t *t, const char *reason) {
     fclose(g_diag_fp);
     g_diag_fp = NULL;
   }
+  t->status_path[0] = '\0';
+  t->diag_path[0] = '\0';
+  t->status_header[0] = '\0';
+  t->mod_file_count = 0;
   return 0;
 
 retained:
@@ -1707,6 +1713,7 @@ static int mount_target(target_t *t, const char *sandbox) {
   link_tree(orig, t->overlay, tree, "", 0, &st);
   log_line("%s: tree %s: %d dirs, %d game links, %d mod links, %d errors",
            t->title_id, tree, st.dirs, st.game_links, st.mod_links, st.errors);
+  t->mod_file_count = st.mod_links;
 
   /* Do not cover app0 when there are no localized files. Roll back an
      incomplete tree. */
@@ -1782,87 +1789,159 @@ static int mount_target(target_t *t, const char *sandbox) {
   return 0;
 }
 
-static void tick(void) {
-  time_t now = time(NULL);
-  if (now >= g_next_discovery) {
-    discover_targets();
-    g_next_discovery = now + 1;
+static int wait_for_sandbox(const char *title_id, char *out,
+                            size_t out_len, uint64_t *waited_ms) {
+  uint64_t started = monotonic_ms();
+  for (;;) {
+    if (find_sandbox_for(title_id, out, out_len) == 0) {
+      if (waited_ms)
+        *waited_ms = monotonic_ms() - started;
+      return 0;
+    }
+    uint64_t elapsed = monotonic_ms() - started;
+    if (elapsed >= 15000) {
+      if (waited_ms)
+        *waited_ms = elapsed;
+      return -1;
+    }
+    usleep(20000);
+  }
+}
+
+static int register_syscore_watcher(pid_t syscore_pid) {
+  int kq = kqueue();
+  if (kq < 0) {
+    log_line("kqueue for SceSysCore pid %d failed: %s", (int)syscore_pid,
+             strerror(errno));
+    return -1;
   }
 
-  for (int i = 0; i < g_target_count; ++i) {
-    target_t *t = &g_targets[i];
+  struct kevent change;
+  EV_SET(&change, (uintptr_t)syscore_pid, EVFILT_PROC,
+         EV_ADD | EV_ENABLE | EV_CLEAR,
+         NOTE_FORK | NOTE_EXEC | NOTE_TRACK, 0, NULL);
+  if (kevent(kq, &change, 1, NULL, 0, NULL) < 0) {
+    int saved = errno;
+    close(kq);
+    errno = saved;
+    log_line("kevent registration for SceSysCore pid %d failed: %s",
+             (int)syscore_pid, strerror(errno));
+    return -1;
+  }
+  return kq;
+}
 
-    if (!t->mounted) {
-      char sandbox[MAX_PATH_LEN] = {0};
-      if (!dir_exists(t->overlay))
+static void handle_game_exec(pid_t game_pid, const char *title_id) {
+  discover_targets();
+  int index = target_index(title_id);
+  if (index < 0) {
+    log_line("%s (pid %d): no localization directory found", title_id,
+             (int)game_pid);
+    return;
+  }
+
+  target_t *t = &g_targets[index];
+  if (t->mounted) {
+    log_line("%s (pid %d): overlay is already active", title_id,
+             (int)game_pid);
+    return;
+  }
+
+  char sandbox[MAX_PATH_LEN] = {0};
+  uint64_t waited_ms = 0;
+  if (wait_for_sandbox(title_id, sandbox, sizeof(sandbox), &waited_ms) != 0) {
+    log_line("%s (pid %d): overlay %s found, but no sandbox with app0 after %llu ms",
+             title_id, (int)game_pid, t->overlay,
+             (unsigned long long)waited_ms);
+    notifyf("App Overlay: %s - game sandbox not found", title_id);
+    return;
+  }
+
+  log_line("%s (pid %d): overlay %s, sandbox %s (ready after %llu ms)",
+           title_id, (int)game_pid, t->overlay, sandbox,
+           (unsigned long long)waited_ms);
+
+  t->pid = game_pid;
+  if (mount_target(t, sandbox) != 0) {
+    notifyf("App Overlay: %s - nothing mounted, see %s", title_id, LOG_FILE);
+    t->pid = 0;
+    t->sandbox[0] = '\0';
+    return;
+  }
+
+  const char *fakelib_suffix = "";
+  if (t->fakelib_merged)
+    fakelib_suffix = " + fakelib (in the existing layer)";
+  else if (t->fakelib_union_mounted)
+    fakelib_suffix = " + fakelib";
+
+  notifyf("App Overlay: %s - %d mod file(s)%s", title_id,
+          t->mod_file_count, fakelib_suffix);
+
+  int exit_status = -1;
+  uint64_t elapsed_ms = 0;
+  int watched =
+      watch_game_process(t, game_pid, &exit_status, &elapsed_ms);
+  if (watched != 0)
+    log_line("watch pid %d failed (%s); assuming it exited", (int)game_pid,
+             strerror(errno));
+
+  log_line("%s (pid %d) exited after %llu s, status 0x%x", title_id,
+           (int)game_pid,
+           (unsigned long long)(elapsed_ms / 1000ULL), exit_status);
+  log_line("exited after %llu ms, status 0x%x",
+           (unsigned long long)elapsed_ms, exit_status);
+  status_stage(t, "game exited, unmounting");
+
+  if (unmount_target(t, "game exited") == 0) {
+    t->pid = 0;
+    t->sandbox[0] = '\0';
+    t->next_pid_scan = 0;
+  }
+}
+
+/* SceSysCore reports child creation and exec separately. NOTE_TRACK adds a
+   process filter for each child, letting us pair NOTE_CHILD with NOTE_EXEC
+   before inspecting the child's title ID. */
+static void watch_syscore_events(pid_t syscore_pid, int kq) {
+  pid_t pending_child = -1;
+
+  while (!g_stop) {
+    struct kevent event;
+    int r = kevent(kq, NULL, 0, &event, 1, NULL);
+    if (r < 0) {
+      if (errno == EINTR)
         continue;
-      if (find_sandbox_for(t->title_id, sandbox, sizeof(sandbox)) != 0)
+      log_line("kevent wait for SceSysCore pid %d failed: %s",
+               (int)syscore_pid, strerror(errno));
+      break;
+    }
+    if (r == 0)
+      continue;
+
+    if (event.fflags & NOTE_CHILD)
+      pending_child = (pid_t)event.ident;
+
+    if ((event.fflags & NOTE_EXEC) && pending_child > 0 &&
+        (pid_t)event.ident == pending_child) {
+      pid_t game_pid = pending_child;
+      pending_child = -1;
+
+      char title_id[10];
+      if (get_process_title_id(game_pid, title_id) != 0)
         continue;
-      if (t->next_try && time(NULL) < t->next_try)
-        continue;
-      log_line("%s: sandbox found, mounting", t->title_id);
-      if (mount_target(t, sandbox) != 0) {
-        t->next_try = time(NULL) + RETRY_DELAY_S;
-        continue;
-      }
-      t->next_try = 0;
-      t->pid = find_game_pid(t->title_id);
-      t->next_pid_scan = time(NULL) + 1;
-      if (t->pid > 0)
-        log_line("%s: watching eboot.bin pid %d", t->title_id, t->pid);
-      else
-        log_line("%s: eboot.bin not found yet; watching sandbox lifetime",
-                 t->title_id);
-      if (t->pid <= 0)
-        continue;
+
+      log_line("game process exec: %s pid %d", title_id, (int)game_pid);
+      handle_game_exec(game_pid, title_id);
     }
 
-    if (t->pid <= 0) {
-      if (time(NULL) < t->next_pid_scan)
-        continue;
-      t->pid = find_game_pid(t->title_id);
-      t->next_pid_scan = time(NULL) + 1;
-      if (t->pid <= 0) {
-        if (!dir_exists(t->sandbox)) {
-          log_line("%s: sandbox disappeared before eboot.bin appeared",
-                   t->title_id);
-          status_stage(t, "game sandbox exited before eboot.bin");
-          if (unmount_target(t, "sandbox exited before game process") == 0) {
-            t->sandbox[0] = '\0';
-            t->next_pid_scan = 0;
-          }
-        }
-        continue;
-      }
-      log_line("%s: eboot.bin appeared, watching pid %d", t->title_id,
-               (int)t->pid);
-    }
-
-    log_line("%s: entering kqueue exit watcher for pid %d", t->title_id,
-             (int)t->pid);
-    int exit_status = -1;
-    uint64_t elapsed_ms = 0;
-    int watched =
-        watch_game_process(t, t->pid, &exit_status, &elapsed_ms);
-    if (watched != 0) {
-      log_line("watch pid %d failed (%s); assuming it exited", (int)t->pid,
-               strerror(errno));
-    }
-
-    log_line("%s (pid %d) exited after %llu s, status 0x%x", t->title_id,
-             (int)t->pid,
-             (unsigned long long)(elapsed_ms / 1000ULL), exit_status);
-    log_line("exited after %llu ms, status 0x%x",
-             (unsigned long long)elapsed_ms, exit_status);
-    status_stage(t, "game exited, unmounting");
-
-    if (unmount_target(t, "game exited") == 0) {
-      t->pid = 0;
-      t->sandbox[0] = '\0';
-      t->next_pid_scan = 0;
+    if (kill(syscore_pid, 0) != 0 && errno == ESRCH) {
+      log_line("SceSysCore pid %d exited", (int)syscore_pid);
+      break;
     }
   }
 }
+
 
 static void shutdown_all(const char *reason) {
   for (int i = 0; i < g_target_count; ++i) {
@@ -1885,25 +1964,25 @@ int main(void) {
 
   discover_targets();
   pid_t syscore = find_syscore_pid();
-  if (syscore > 0)
-    log_line("ovrlmnt started, watching SceSysCore pid %d; %d target(s)",
-             (int)syscore, g_target_count);
-  else
-    log_line("ovrlmnt started; SceSysCore not found yet; %d target(s)",
-             g_target_count);
+  if (syscore <= 0) {
+    log_line("SceSysCore.elf not found");
+    notifyf("App Overlay: SceSysCore.elf not found");
+    return 1;
+  }
 
+  log_line("started (v6 + fakelib), watching SceSysCore pid %d",
+           (int)syscore);
   notifyf("App Overlay loaded (%d root(s)). Start the game now.",
           g_target_count);
 
-  while (!g_stop) {
-    tick();
-    if (syscore > 0 && kill(syscore, 0) != 0 && errno == ESRCH) {
-      log_line("SceSysCore pid %d exited", (int)syscore);
-      break;
-    }
-    usleep(POLL_INTERVAL_MS * 1000);
+  int kq = register_syscore_watcher(syscore);
+  if (kq < 0) {
+    shutdown_all("SceSysCore watcher setup failed");
+    return 1;
   }
 
+  watch_syscore_events(syscore, kq);
+  close(kq);
   shutdown_all("daemon stop");
   log_line("ovrlmnt stopped");
   return 0;
