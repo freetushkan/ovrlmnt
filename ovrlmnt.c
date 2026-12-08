@@ -580,7 +580,7 @@ static void restore_merged_fakelib(target_t *t) {
   }
   t->fakelib_count = 0;
   t->fakelib_merged = 0;
-  t->common_lib[0] = '\\0';
+  t->common_lib[0] = '\0';
 }
 
 static int merge_fakelib_into_existing_layer(target_t *t,
@@ -756,7 +756,7 @@ static int release_fakelib(target_t *t) {
     }
     if (!failed) {
       t->fakelib_union_mounted = 0;
-      t->common_lib[0] = '\\0';
+      t->common_lib[0] = '\0';
     }
   }
   if (!t->fakelib_union_mounted && t->fakelib_merged)
