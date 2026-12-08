@@ -150,16 +150,43 @@ checks whether the game sees the AMPR module after launch.
 
 ### Porting status
 
-The current `ovrlmnt.c` reads the optional per-title
-`/data/app_overlay/<title_id>/ampr_emu.index.game` file (up to 4 MiB) into
-memory and uses its contents as a filter for mount-path diagnostics. That is
-a narrow diagnostic path, not a reconstruction of the AMPR index/command
-runtime: the port does not yet reproduce the semantics of
-`ampr_emu.index*`, `ampr_assets.index*`, or `ampr_commands.bin`, nor their
-read/write/rename lifecycle. It also checks whether `libSceAmpr.sprx` is
-visible and records mount snapshots. No AMPR state file is deleted based only
-on its name; destructive cleanup remains disabled until its original control
-flow and ownership rules are confirmed.
+AMPR steps reconstructed from the worker:
+
+1. **State reset at sandbox discovery** (`0x1db25–0x1dc63`): the worker builds
+   `/data/app_overlay/<title>_<name>` and calls `unlink()` on seven literals
+   (`ampr_emu.log`, `ampr_emu.index`, `ampr_emu.index.tmp`,
+   `ampr_emu.index.bak`, `ampr_assets.index`, `ampr_assets.index.runtime`,
+   `ampr_commands.bin`), ignoring failures. The per-title `.game` copy is not
+   in that list.
+2. **Index capture after the overlay** (`0x1e8f4–0x1e925`): the source is
+   `"%s/ampr_emu.index"` formatted from `[rbp-0x2230]`, which is built at
+   `0x1d969` as `"%s/%s"` of `/mnt/sandbox/<title>_<pid>` and `_ovl_orig`.
+   The call is `sub_20230(path, title_id, "ampr_emu.index.game", 0x400000)`,
+   and it is skipped when the `app0 -> _ovl_orig` mount failed (`0x1e8f0`).
+   `sub_20230` opens the source `"rb"`, formats the destination with
+   `snprintf("%s/%s_%s", "/data/app_overlay", title_id, name)` at `0x20271`
+   (underscore separator, no per-title subdirectory), opens it `"wb"`, copies
+   `0x4000`-byte chunks while the running total is below `0x400000` (checked
+   after each write), and logs `saved %s -> %s (%ld bytes)` only when the
+   diagnostic stream is open. The copy itself is unconditional.
+3. **eboot.bin probe** (`0x1e826–0x1e8c8`): the path is `"%s/eboot.bin"` with
+   the root chosen by `cmove` at `0x1e84e` — `_ovl_orig` when the
+   `app0 -> _ovl_orig` mount returned 0, `app0` otherwise. The same selected
+   root feeds the `game app0 root (original)` listing at `0x1e8da`. Logged as
+   `eboot.bin: %lld bytes, mtime %lld` or `eboot.bin: stat failed (%s)`.
+4. **Mount snapshots** (`0x1e93c`, `0x1eaf8`): `sub_20360(when, prefix, filter)`
+   receives `[rbp-0x1a30]` — the sandbox root `/mnt/sandbox/<title>_<pid>` — as
+   the prefix and `[rbp-0x38]` — the cached title id — as the filter. The
+   `.game` file is written only and never read back.
+
+Corrections to earlier readings of this report: the source is the **original**
+app0 snapshot (`_ovl_orig`), not `common/lib` and not `app0` after the tree is
+mounted; the destination uses an **underscore** separator; and the mount
+snapshots filter by title id under the sandbox root, not by `.game` contents.
+
+The port still does not reproduce the AMPR index/command runtime itself: the
+semantics of `ampr_emu.index*`, `ampr_assets.index*`, and `ampr_commands.bin`
+(read/write/rename lifecycle, ownership, restore) remain unrecovered.
 
 The AMPR strings and loader table do not by themselves prove that AMPR caused
 the reported game crash. In the supplied console log, `libSceAmpr.sprx` is

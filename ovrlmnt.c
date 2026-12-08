@@ -676,15 +676,15 @@ static uint64_t monotonic_ms(void) {
 /* Preserve the title's current common/lib/ampr_emu.index as
    /data/app_overlay/<TITLE>/ampr_emu.index.game. The reference opens the
    source read-only and the backup with "wb"; it does not modify the source. */
-static void backup_game_ampr_index(const target_t *t, const char *common_lib) {
-  if (!g_diag_fp || !common_lib || !common_lib[0])
+static void backup_game_ampr_index(const target_t *t, const char *orig) {
+  if (!orig || !orig[0])
     return;
 
   char source[MAX_PATH_LEN];
   char backup[MAX_PATH_LEN];
-  snprintf(source, sizeof(source), "%s/ampr_emu.index", common_lib);
-  snprintf(backup, sizeof(backup), "/data/app_overlay/%s/ampr_emu.index.game",
-           t->title_id);
+  snprintf(source, sizeof(source), "%s/ampr_emu.index", orig);
+  snprintf(backup, sizeof(backup),
+           "/data/app_overlay/%s_ampr_emu.index.game", t->title_id);
 
   FILE *in = fopen(source, "rb");
   if (!in)
@@ -698,24 +698,23 @@ static void backup_game_ampr_index(const target_t *t, const char *common_lib) {
 
   char buffer[0x4000];
   size_t total = 0;
-  while (total < 0x400000) {
-    size_t want = sizeof(buffer);
-    if (want > 0x400000 - total)
-      want = 0x400000 - total;
-    size_t n = fread(buffer, 1, want, in);
+  for (;;) {
+    size_t n = fread(buffer, 1, sizeof(buffer), in);
     if (n == 0)
       break;
-    size_t written = fwrite(buffer, 1, n, out);
-    total += written;
-    if (written != n)
+    fwrite(buffer, 1, n, out);
+    total += n;
+    if (total >= 0x400000)
       break;
   }
 
   fclose(out);
   fclose(in);
-  fprintf(g_diag_fp, "saved %s -> %s (%ld bytes)\n", source, backup,
-          (long)total);
-  fflush(g_diag_fp);
+  if (g_diag_fp) {
+    fprintf(g_diag_fp, "saved %s -> %s (%ld bytes)\n", source, backup,
+            (long)total);
+    fflush(g_diag_fp);
+  }
 }
 
 /* The original removes stale generated AMPR state with title-prefixed names
@@ -1537,7 +1536,7 @@ static int watch_game_process(target_t *t, pid_t pid, int *exit_status,
     int r = kevent(kq, NULL, 0, &event, 1, timeout_ptr);
     if (r == 0 && first_wait) {
       status_stage(t, "game running, taking the 1.5 s snapshot");
-      log_mount_snapshot("1.5 s after start", t->common_lib, t->title_id);
+      log_mount_snapshot("1.5 s after start", t->sandbox, t->title_id);
       log_ampr_presence(t, "1.5 s after start");
       list_directory("other tool's library layer, 1.5 s after start",
                      t->common_lib, 40, NULL);
@@ -1697,7 +1696,10 @@ static int mount_target(target_t *t, const char *sandbox) {
   }
 
   log_line("%s: mounting app0 -> _ovl_orig (nullfs)", t->title_id);
-  if (mount_logged("nullfs", t->title_id, app0, orig) != 0) {
+  /* The reference keeps this result in [rbp-0x48] (0x1e595) and reuses it for
+     the eboot.bin root choice and the index-backup gate. */
+  int app0_orig_mount = mount_logged("nullfs", t->title_id, app0, orig);
+  if (app0_orig_mount != 0) {
     unmount_target(t, "mount rollback");
     return -1;
   }
@@ -1773,9 +1775,30 @@ static int mount_target(target_t *t, const char *sandbox) {
   log_line("%s: overlay active on %s", t->title_id, sandbox);
   log_line("%s: applied %s -> %s", t->title_id, t->overlay, sandbox);
   status_stage(t, "right after the overlay");
-  list_directory("game app0 root (original)", orig, 200, NULL);
-  backup_game_ampr_index(t, t->common_lib);
-  log_mount_snapshot("right after the overlay", t->common_lib, t->title_id);
+
+  /* The reference probes eboot.bin through a root selected with cmove at
+     0x1e84e: [rbp-0x2230] (_ovl_orig) when the app0 -> _ovl_orig nullfs mount
+     returned 0, otherwise [rbp-0x2630] (app0). The same selected root is used
+     for the "game app0 root (original)" listing at 0x1e8da. The index backup
+     at 0x1e8f4 is skipped entirely when that mount failed (0x1e8f0), and its
+     source is always _ovl_orig. */
+  int app0_orig_ok = (app0_orig_mount == 0);
+  const char *app0_root = app0_orig_ok ? orig : app0;
+
+  char eboot_path[MAX_PATH_LEN];
+  struct stat eboot_st;
+  snprintf(eboot_path, sizeof(eboot_path), "%s/eboot.bin", app0_root);
+  if (stat(eboot_path, &eboot_st) == 0) {
+    log_line("eboot.bin: %lld bytes, mtime %lld", (long long)eboot_st.st_size,
+             (long long)eboot_st.st_mtime);
+  } else {
+    log_line("eboot.bin: stat failed (%s)", strerror(errno));
+  }
+
+  list_directory("game app0 root (original)", app0_root, 200, NULL);
+  if (app0_orig_ok)
+    backup_game_ampr_index(t, orig);
+  log_mount_snapshot("right after the overlay", t->sandbox, t->title_id);
   log_ampr_presence(t, "right after the overlay");
   list_directory("system libs right after the overlay", t->common_lib, 200,
                  NULL);
