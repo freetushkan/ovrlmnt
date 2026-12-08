@@ -61,7 +61,7 @@
 #ifndef MAX_TARGETS
 #define MAX_TARGETS 8
 #endif
-#define MAX_FAKELIB_FILES 8
+#define MAX_FAKELIB_FILES 56
 #ifndef POLL_INTERVAL_MS
 #define POLL_INTERVAL_MS 200
 #endif
@@ -482,9 +482,6 @@ typedef struct {
   char diag_path[MAX_PATH_LEN];
   char status_header[512];
   uint64_t started_mono_ms;
-  uint64_t delayed_diag_at_ms;
-  int delayed_diag_pending;
-  int delayed_diag_done;
   int fakelib_union_mounted;
   int fakelib_merged;
   int fakelib_count;
@@ -1492,26 +1489,100 @@ static pid_t find_syscore_pid(void) {
   return find_pid_by_comm("SceSysCore.elf", 1, NULL);
 }
 
-/* 0 = exited, 1 = still running (timeout), -1 = kqueue unavailable */
-static int watch_pid(pid_t pid, int timeout_ms) {
+/* Register one NOTE_EXIT event. The reference waits 1.5 s for its
+   post-launch diagnostics, then blocks indefinitely for the exit event. */
+static int watch_game_process(target_t *t, pid_t pid, int *exit_status,
+                              uint64_t *elapsed_ms) {
   int kq = kqueue();
-  if (kq < 0)
-    return -1;
-  struct kevent ev;
-  EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-  if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
-    close(kq);
+  if (kq < 0) {
+    log_line("kqueue for %s pid %d failed: %s", t->title_id, (int)pid,
+             strerror(errno));
     return -1;
   }
-  struct kevent out;
-  struct timespec ts;
-  ts.tv_sec = timeout_ms / 1000;
-  ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
-  int r = kevent(kq, NULL, 0, &out, 1, &ts);
-  close(kq);
-  if (r < 0)
+
+  struct kevent change;
+  EV_SET(&change, (uintptr_t)pid, EVFILT_PROC,
+         EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+  if (kevent(kq, &change, 1, NULL, 0, NULL) < 0) {
+    int saved = errno;
+    close(kq);
+    errno = saved;
+    log_line("kevent registration for %s pid %d failed: %s", t->title_id,
+             (int)pid, strerror(errno));
     return -1;
-  return r == 0 ? 1 : 0;
+  }
+
+  struct timespec started;
+  struct timespec finished;
+  clock_gettime(CLOCK_MONOTONIC, &started);
+
+  int first_wait = 1;
+  int result = -1;
+  int status = -1;
+
+  for (;;) {
+    struct kevent event;
+    struct timespec first_timeout;
+    struct timespec *timeout_ptr = NULL;
+
+    if (first_wait) {
+      first_timeout.tv_sec = 1;
+      first_timeout.tv_nsec = 500000000L;
+      timeout_ptr = &first_timeout;
+    }
+
+    int r = kevent(kq, NULL, 0, &event, 1, timeout_ptr);
+    if (r == 0 && first_wait) {
+      status_stage(t, "game running, taking the 1.5 s snapshot");
+      log_mount_snapshot("1.5 s after start", t->common_lib, t->title_id);
+      log_ampr_presence(t, "1.5 s after start");
+      list_directory("other tool's library layer, 1.5 s after start",
+                     t->common_lib, 40, NULL);
+      status_stage(t, "game running with the overlay (after the 1.5 s snapshot)");
+      first_wait = 0;
+      continue;
+    }
+
+    if (r > 0) {
+      status = (int)event.data;
+      result = 0;
+      break;
+    }
+
+    if (r < 0 && errno == EINTR) {
+      if (g_stop) {
+        status = -1;
+        break;
+      }
+      continue;
+    }
+
+    if (r < 0) {
+      log_line("kevent wait for %s pid %d failed: %s", t->title_id, (int)pid,
+               strerror(errno));
+      status = -1;
+      break;
+    }
+
+    /* A zero result after the first timeout should only be possible if
+       another finite timeout was introduced; treat it as a retry. */
+    first_wait = 0;
+  }
+
+  clock_gettime(CLOCK_MONOTONIC, &finished);
+  close(kq);
+
+  int64_t seconds = (int64_t)finished.tv_sec - (int64_t)started.tv_sec;
+  int64_t nanoseconds = (int64_t)finished.tv_nsec -
+                        (int64_t)started.tv_nsec;
+  int64_t elapsed = seconds * 1000 + nanoseconds / 1000000;
+  if (elapsed < 0)
+    elapsed = 0;
+  if (elapsed_ms)
+    *elapsed_ms = (uint64_t)elapsed;
+  if (exit_status)
+    *exit_status = status;
+  return result;
 }
 
 static void paths_for(const target_t *t, char *app0, char *orig, char *mod,
@@ -1557,10 +1628,6 @@ static int unmount_target(target_t *t, const char *reason) {
   rmdir(mod);
   rmdir(orig);
   t->mounted = 0;
-  t->watch_started = 0;
-  t->delayed_diag_pending = 0;
-  t->delayed_diag_done = 0;
-  t->delayed_diag_at_ms = 0;
   t->pid = 0;
   t->common_lib[0] = '\0';
   log_line("%s: released (%s)", t->title_id, reason);
@@ -1739,68 +1806,60 @@ static void tick(void) {
         continue;
       }
       t->next_try = 0;
-      t->watch_started = 0;
       t->pid = find_game_pid(t->title_id);
       t->next_pid_scan = time(NULL) + 1;
-      if (t->pid > 0) {
+      if (t->pid > 0)
         log_line("%s: watching eboot.bin pid %d", t->title_id, t->pid);
-        t->delayed_diag_at_ms = monotonic_ms() + 1500;
-        t->delayed_diag_pending = 1;
-      } else {
+      else
         log_line("%s: eboot.bin not found yet; watching sandbox lifetime",
                  t->title_id);
-      }
-      continue;
+      if (t->pid <= 0)
+        continue;
     }
 
-    int gone = 0;
-    if (t->pid <= 0 && time(NULL) >= t->next_pid_scan) {
+    if (t->pid <= 0) {
+      if (time(NULL) < t->next_pid_scan)
+        continue;
       t->pid = find_game_pid(t->title_id);
       t->next_pid_scan = time(NULL) + 1;
-      if (t->pid > 0) {
-        log_line("%s: eboot.bin appeared, watching pid %d", t->title_id,
-                 t->pid);
-        t->delayed_diag_at_ms = monotonic_ms() + 1500;
-        t->delayed_diag_pending = 1;
+      if (t->pid <= 0) {
+        if (!dir_exists(t->sandbox)) {
+          log_line("%s: sandbox disappeared before eboot.bin appeared",
+                   t->title_id);
+          status_stage(t, "game sandbox exited before eboot.bin");
+          if (unmount_target(t, "sandbox exited before game process") == 0) {
+            t->sandbox[0] = '\0';
+            t->next_pid_scan = 0;
+          }
+        }
+        continue;
       }
+      log_line("%s: eboot.bin appeared, watching pid %d", t->title_id,
+               (int)t->pid);
     }
-    if (t->pid > 0 && t->delayed_diag_pending &&
-        monotonic_ms() >= t->delayed_diag_at_ms) {
-      status_stage(t, "game running, taking the 1.5 s snapshot");
-      log_mount_snapshot("1.5 s after start", t->common_lib, t->title_id);
-      log_ampr_presence(t, "1.5 s after start");
-      list_directory("other tool's library layer, 1.5 s after start",
-                     t->common_lib, 40, NULL);
-      status_stage(t, "game running with the overlay (after the 1.5 s snapshot)");
-      t->delayed_diag_pending = 0;
-      t->delayed_diag_done = 1;
-    }
-    if (t->pid > 0) {
-      if (!t->watch_started) {
-        log_line("%s: entering kqueue exit watcher for pid %d", t->title_id,
-                 t->pid);
-        t->watch_started = 1;
-      }
-      int r = watch_pid(t->pid, POLL_INTERVAL_MS);
-      if (r == 0)
-        gone = 1;
-      else if (r < 0) {
-        if (kill(t->pid, 0) != 0 && errno == ESRCH)
-          gone = 1;
-      }
-    } else if (!dir_exists(t->sandbox)) {
-      gone = 1;
-    }
-    if (!gone && !dir_exists(t->sandbox))
-      gone = 1;
 
-    if (gone) {
-      log_line("%s: game exited, unmounting", t->title_id);
-      if (unmount_target(t, "game exited") == 0) {
-        t->pid = 0;
-        t->sandbox[0] = '\0';
-        t->next_pid_scan = 0;
-      }
+    log_line("%s: entering kqueue exit watcher for pid %d", t->title_id,
+             (int)t->pid);
+    int exit_status = -1;
+    uint64_t elapsed_ms = 0;
+    int watched =
+        watch_game_process(t, t->pid, &exit_status, &elapsed_ms);
+    if (watched != 0) {
+      log_line("watch pid %d failed (%s); assuming it exited", (int)t->pid,
+               strerror(errno));
+    }
+
+    log_line("%s (pid %d) exited after %llu s, status 0x%x", t->title_id,
+             (int)t->pid,
+             (unsigned long long)(elapsed_ms / 1000ULL), exit_status);
+    log_line("exited after %llu ms, status 0x%x",
+             (unsigned long long)elapsed_ms, exit_status);
+    status_stage(t, "game exited, unmounting");
+
+    if (unmount_target(t, "game exited") == 0) {
+      t->pid = 0;
+      t->sandbox[0] = '\0';
+      t->next_pid_scan = 0;
     }
   }
 }
