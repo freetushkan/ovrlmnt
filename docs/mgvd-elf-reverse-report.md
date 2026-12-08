@@ -110,6 +110,55 @@ are ELF virtual addresses.
 | 0x20890–0x20dfb | Fakelib file placement, backup/link/copy and restore bookkeeping |
 | 0x20e00–0x20f17 | Relative symlink construction and error accounting |
 
+
+## AMPR integration (important runtime path)
+
+There is no direct `DT_NEEDED` entry for `libSceAmpr.sprx`. However, the
+binary has two separate AMPR-related runtime paths; describing the ELF as
+having no AMPR relationship would therefore be misleading.
+
+### Dynamic system-module loader
+
+A static name-to-module table contains `libSceAmpr.sprx` (the string is
+referenced by an `R_X86_64_RELATIVE` relocation at virtual address
+`0x5c800`, resolving to the string at `0x66540`). The loader routine around
+`0x45a50–0x45e95` iterates a table of 0x89 (137) name/ID entries, compares
+the requested module name against the table, and calls the internal
+`sceSysmoduleLoadModuleInternal` function with the corresponding module ID.
+The error string `sceSysmoduleLoadModuleInternal: 0x%x` is referenced by
+this path. This is runtime module-loading support, not a static ELF
+dependency; the presence in the table means the binary can request this
+module by name, not that every execution necessarily loads it.
+
+### AMPR emulator/index handling
+
+The worker also constructs and checks AMPR-related filenames, including:
+
+- `ampr_emu.index.game`
+- `ampr_emu.index`, `ampr_emu.index.tmp`, `ampr_emu.index.bak`
+- `ampr_assets.index`, `ampr_assets.index.runtime`
+- `ampr_commands.bin`
+- `/app0/ampr_emu.log` and per-title AMPR log paths
+
+The path-building sequence is visible around `0x1db82–0x1dc55`. The worker
+also emits `libSceAmpr seen by the game` around `0x1e968` and a second
+observation `libSceAmpr seen by the game, 1.5 s after start` around
+`0x1eb27`. Thus the original has AMPR-specific index/command handling and
+checks whether the game sees the AMPR module after launch.
+
+### Porting status
+
+The current `ovrlmnt.c` does not contain AMPR index/command handling or the
+name-to-module-ID loader; it only ports the app0 tree, fakelib mount/merge,
+and process/sandbox watcher. This is a material functional difference from
+`mgvd.elf` and must be treated as an outstanding part of the reconstruction.
+
+The AMPR strings and loader table do not by themselves prove that AMPR caused
+the reported game crash. In the supplied console log, `libSceAmpr.sprx` is
+listed among the game's mapped dynamic libraries, but the fatal `RIP` is
+inside the `eboot.bin` address range, not the AMPR mapping. The log therefore
+confirms the module was loaded, not that the fault originated inside it.
+
 ## Deliberately excluded parts
 
 The binary also contains a product/web layer: HTTP/TLS server and request
