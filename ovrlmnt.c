@@ -914,7 +914,10 @@ static void init_status_file(target_t *t, pid_t syscore_pid) {
            "/data/app_overlay/running_%s.txt", t->title_id);
   snprintf(t->diag_path, sizeof(t->diag_path),
            "/data/app_overlay/diag_%s.txt", t->title_id);
-  t->started_mono_ms = monotonic_ms();
+  if (!t->started_mono_ms)
+    t->started_mono_ms = monotonic_ms();
+  if (!t->started_wall_time)
+    t->started_wall_time = time(NULL);
 
   mkdir("/data/app_overlay", 0777);
   if (g_diag_fp) {
@@ -926,10 +929,9 @@ static void init_status_file(target_t *t, pid_t syscore_pid) {
     log_line("%s: cannot open diagnostic file %s: %s", t->title_id,
              t->diag_path, strerror(errno));
 
-  time_t now = time(NULL);
   struct tm local_tm;
   char started[64] = "unknown";
-  if (localtime_r(&now, &local_tm))
+  if (localtime_r(&t->started_wall_time, &local_tm))
     strftime(started, sizeof(started), "%Y-%m-%d %H:%M:%S", &local_tm);
 
   snprintf(t->status_header, sizeof(t->status_header),
@@ -1514,9 +1516,8 @@ static int watch_game_process(target_t *t, pid_t pid, int *exit_status,
     return -1;
   }
 
-  struct timespec started;
-  struct timespec finished;
-  clock_gettime(CLOCK_MONOTONIC, &started);
+  uint64_t started_ms =
+      t->started_mono_ms ? t->started_mono_ms : monotonic_ms();
 
   int first_wait = 1;
   int result = -1;
@@ -1571,17 +1572,12 @@ static int watch_game_process(target_t *t, pid_t pid, int *exit_status,
     first_wait = 0;
   }
 
-  clock_gettime(CLOCK_MONOTONIC, &finished);
   close(kq);
 
-  int64_t seconds = (int64_t)finished.tv_sec - (int64_t)started.tv_sec;
-  int64_t nanoseconds = (int64_t)finished.tv_nsec -
-                        (int64_t)started.tv_nsec;
-  int64_t elapsed = seconds * 1000 + nanoseconds / 1000000;
-  if (elapsed < 0)
-    elapsed = 0;
+  uint64_t finished_ms = monotonic_ms();
+  uint64_t elapsed = finished_ms >= started_ms ? finished_ms - started_ms : 0;
   if (elapsed_ms)
-    *elapsed_ms = (uint64_t)elapsed;
+    *elapsed_ms = elapsed;
   if (exit_status)
     *exit_status = status;
   return result;
@@ -1642,6 +1638,9 @@ static int unmount_target(target_t *t, const char *reason) {
   t->status_path[0] = '\0';
   t->diag_path[0] = '\0';
   t->status_header[0] = '\0';
+  t->started_mono_ms = 0;
+  t->started_wall_time = 0;
+  t->sandbox[0] = '\0';
   t->mod_file_count = 0;
   return 0;
 
@@ -1676,14 +1675,17 @@ static int mount_target(target_t *t, const char *sandbox) {
 
   if (mkdir(orig, 0755) != 0 && errno != EEXIST) {
     log_line("%s: mkdir %s failed: %s", t->title_id, orig, strerror(errno));
+    unmount_target(t, "work directory creation failed");
     return -1;
   }
   if (mkdir(mod, 0755) != 0 && errno != EEXIST) {
     log_line("%s: mkdir %s failed: %s", t->title_id, mod, strerror(errno));
+    unmount_target(t, "work directory creation failed");
     return -1;
   }
   if (mkdir(tree, 0755) != 0 && errno != EEXIST) {
     log_line("%s: mkdir %s failed: %s", t->title_id, tree, strerror(errno));
+    unmount_target(t, "work directory creation failed");
     return -1;
   }
   if (is_mounted(orig, NULL) || is_mounted(mod, NULL) ||
@@ -1725,16 +1727,7 @@ static int mount_target(target_t *t, const char *sandbox) {
   }
   if (st.mod_links <= 0) {
     log_line("%s: no mod links, app0 left untouched", t->title_id);
-    if (layer_is_ours(mod, t->overlay))
-      tear_down(t->title_id, mod);
-    if (layer_is_ours(orig, app0))
-      tear_down(t->title_id, orig);
-    rm_tree(tree);
-    rmdir(tree);
-    rmdir(mod);
-    rmdir(orig);
-    t->mounted = 0;
-    release_fakelib(t);
+    unmount_target(t, "no localized files");
     return -1;
   }
 
@@ -1846,6 +1839,9 @@ static void handle_game_exec(pid_t game_pid, const char *title_id) {
              (int)game_pid);
     return;
   }
+
+  t->started_mono_ms = monotonic_ms();
+  t->started_wall_time = time(NULL);
 
   char sandbox[MAX_PATH_LEN] = {0};
   uint64_t waited_ms = 0;
