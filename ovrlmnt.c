@@ -439,6 +439,9 @@ typedef struct {
   time_t next_try;
   time_t next_pid_scan;
   char common_lib[MAX_PATH_LEN]; /* visible path to the runtime common/lib directory */
+  char status_path[MAX_PATH_LEN];
+  char status_header[512];
+  uint64_t started_mono_ms;
   uint64_t delayed_diag_at_ms;
   int delayed_diag_pending;
   int delayed_diag_done;
@@ -713,6 +716,93 @@ static void log_mount_snapshot(const char *when, const char *prefix_path) {
   free(mounts);
 }
 
+
+static void status_stage(target_t *t, const char *stage) {
+  if (!t->status_path[0] || !stage || !stage[0])
+    return;
+  FILE *fp = fopen(t->status_path, "a");
+  if (!fp)
+    return;
+  uint64_t now = monotonic_ms();
+  uint64_t elapsed = now >= t->started_mono_ms
+                         ? now - t->started_mono_ms
+                         : 0;
+  fprintf(fp, "%s\nstage: %s (%llu ms after start)\n", t->status_header,
+          stage, (unsigned long long)elapsed);
+  fclose(fp);
+}
+
+static void init_status_file(target_t *t, pid_t syscore_pid) {
+  if (t->status_path[0])
+    return;
+
+  snprintf(t->status_path, sizeof(t->status_path),
+           "/data/app_overlay/running_%s.txt", t->title_id);
+  t->started_mono_ms = monotonic_ms();
+
+  time_t now = time(NULL);
+  struct tm local_tm;
+  char started[64] = "unknown";
+  if (localtime_r(&now, &local_tm))
+    strftime(started, sizeof(started), "%Y-%m-%d %H:%M:%S", &local_tm);
+
+  snprintf(t->status_header, sizeof(t->status_header),
+           "%s pid %d sandbox %s, started %s", t->title_id,
+           (int)syscore_pid, t->sandbox, started);
+}
+
+static void list_directory(const char *label, const char *path,
+                           int max_entries, const char *filter) {
+  DIR *dir = opendir(path);
+  if (!dir) {
+    log_line("%s: opendir %s failed: %s", label, path, strerror(errno));
+    return;
+  }
+
+  int shown = 0;
+  int matched = 0;
+  struct dirent *entry;
+  while ((entry = readdir(dir)) != NULL) {
+    if (is_dot(entry->d_name))
+      continue;
+    if (filter && filter[0] && !strstr(entry->d_name, filter))
+      continue;
+
+    ++matched;
+    if (max_entries > 0 && shown >= max_entries)
+      continue;
+
+    char full[MAX_PATH_LEN];
+    struct stat st;
+    snprintf(full, sizeof(full), "%s/%s", path, entry->d_name);
+    if (lstat(full, &st) != 0) {
+      log_line("%s: %s (lstat failed: %s)", label, entry->d_name,
+               strerror(errno));
+    } else if (S_ISDIR(st.st_mode)) {
+      log_line("%s: dir  %s", label, entry->d_name);
+    } else if (S_ISLNK(st.st_mode)) {
+      char target[MAX_PATH_LEN];
+      ssize_t n = readlink(full, target, sizeof(target) - 1);
+      if (n >= 0) {
+        target[n] = '\0';
+        log_line("%s: link %s -> %s", label, entry->d_name, target);
+      } else {
+        log_line("%s: link %s (readlink failed: %s)", label, entry->d_name,
+                 strerror(errno));
+      }
+    } else if (S_ISREG(st.st_mode)) {
+      log_line("%s: file %s (%lld bytes)", label, entry->d_name,
+               (long long)st.st_size);
+    } else {
+      log_line("%s: other %s (mode 0%o)", label, entry->d_name,
+               (unsigned)(st.st_mode & S_IFMT));
+    }
+    ++shown;
+  }
+  closedir(dir);
+  log_line("%s: %d matching entr(y/ies), %d displayed", label, matched, shown);
+}
+
 /* mgvd's mount resolver follows a nullfs view back to its source.
    If a parent of common/lib is already nullfs-mounted by another payload,
    merging into the visible path can land in the wrong layer; translate the
@@ -950,8 +1040,13 @@ static int prepare_fakelib(target_t *t) {
   }
 
   strlcpy(t->common_lib, common_lib, sizeof(t->common_lib));
-  if (!have_fakelib)
+  status_stage(t, "system libs before our fakelib");
+  log_mount_snapshot("system libs before our fakelib", common_lib);
+  list_directory("system libs before our fakelib", common_lib, 40, "ampr");
+  if (!have_fakelib) {
+    list_directory("system libs (no fakelib of ours)", common_lib, 40, NULL);
     return 0;
+  }
 
   char backing_lib[MAX_PATH_LEN] = {0};
   if (resolve_nullfs_backing_path(common_lib, backing_lib,
@@ -1287,6 +1382,12 @@ static int mount_target(target_t *t, const char *sandbox) {
     return 0;
   }
 
+  if (!t->status_path[0]) {
+    pid_t syscore_pid = find_syscore_pid();
+    init_status_file(t, syscore_pid);
+    status_stage(t, "sandbox found");
+  }
+
   cleanup_ampr_state(t->title_id);
   if (prepare_fakelib(t) != 0)
     log_line("%s: fakelib preparation had errors; continuing with app0 overlay",
@@ -1396,8 +1497,11 @@ static int mount_target(target_t *t, const char *sandbox) {
   t->mounted = 1;
   log_line("%s: overlay active on %s", t->title_id, sandbox);
   log_line("%s: applied %s -> %s", t->title_id, t->overlay, sandbox);
+  status_stage(t, "right after the overlay");
   log_mount_snapshot("right after the overlay", t->common_lib);
   log_ampr_presence(t, "right after the overlay");
+  list_directory("system libs right after the overlay", t->common_lib, 40,
+                 "ampr");
   return 0;
 }
 
@@ -1452,8 +1556,12 @@ static void tick(void) {
     }
     if (t->pid > 0 && t->delayed_diag_pending &&
         monotonic_ms() >= t->delayed_diag_at_ms) {
+      status_stage(t, "game running, taking the 1.5 s snapshot");
       log_mount_snapshot("1.5 s after start", t->common_lib);
       log_ampr_presence(t, "1.5 s after start");
+      list_directory("system libs 1.5 s after start", t->common_lib, 40,
+                     "ampr");
+      status_stage(t, "game running with the overlay (after the 1.5 s snapshot)");
       t->delayed_diag_pending = 0;
       t->delayed_diag_done = 1;
     }
