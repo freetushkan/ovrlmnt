@@ -544,6 +544,69 @@ static int copy_file_bytes(const char *src, const char *dst) {
   return 0;
 }
 
+/* The reference creates copied .mgv-orig backups exclusively.
+   Never truncate a pre-existing backup: it may be the only original file. */
+static int copy_file_exclusive(const char *src, const char *dst) {
+  int in_fd = open(src, O_RDONLY);
+  if (in_fd < 0) {
+    log_line("fakelib: open %s failed: %s", src, strerror(errno));
+    return -1;
+  }
+
+  struct stat src_st;
+  if (fstat(in_fd, &src_st) != 0) {
+    int saved = errno;
+    close(in_fd);
+    errno = saved;
+    return -1;
+  }
+
+  int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL, 0777);
+  if (out_fd < 0) {
+    int saved = errno;
+    close(in_fd);
+    errno = saved;
+    log_line("fakelib: exclusive backup create %s failed: %s", dst,
+             strerror(errno));
+    return -1;
+  }
+
+  char buffer[64 * 1024];
+  int failed = 0;
+  ssize_t n;
+  while ((n = read(in_fd, buffer, sizeof(buffer))) > 0) {
+    ssize_t written = 0;
+    while (written < n) {
+      ssize_t w = write(out_fd, buffer + written, (size_t)(n - written));
+      if (w <= 0) {
+        failed = 1;
+        break;
+      }
+      written += w;
+    }
+    if (failed)
+      break;
+  }
+  if (n < 0)
+    failed = 1;
+  if (!failed && fsync(out_fd) != 0)
+    failed = 1;
+  if (!failed && fchmod(out_fd, 0777) != 0)
+    failed = 1;
+
+  int saved = errno;
+  close(out_fd);
+  close(in_fd);
+  if (failed) {
+    unlink(dst);
+    errno = saved ? saved : EIO;
+    log_line("fakelib: exclusive backup copy %s -> %s failed: %s", src, dst,
+             strerror(errno));
+    return -1;
+  }
+  return 0;
+}
+
 /* Return the per-title inner common/lib directory (usually
    <sandbox>/<random-name>/common/lib), not a guessed fixed path. */
 static int find_common_lib(const char *sandbox, char *out, size_t out_len) {
@@ -639,6 +702,9 @@ static int g_have_mount_hash;
    mountpoint starts with prefix_path are always shown; otherwise common
    payload-only mounts are filtered to keep the snapshot useful. */
 static void log_mount_snapshot(const char *when, const char *prefix_path) {
+  if (!g_diag_fp)
+    return;
+
   int capacity = getfsstat(NULL, 0, MNT_NOWAIT);
   if (capacity < 0) {
     log_line("mount snapshot (%s): getfsstat size query failed: %s", when,
@@ -710,21 +776,11 @@ static void log_mount_snapshot(const char *when, const char *prefix_path) {
   uint32_t hash = mount_text_hash(text);
   int same = g_have_mount_hash && hash == g_last_mount_hash;
   if (same) {
-    log_line("== mounts (%s): same as above (%d total, %d shown, hash %08x)",
-             when, count, shown, hash);
+    log_line("== mounts (%s): same %d as above (%d total)", when, shown,
+             count);
   } else {
-    log_line("== mounts (%s): %d total, %d shown, hash %08x", when, count,
-             shown, hash);
-    int line_no = 0;
-    char *save = NULL;
-    for (char *line = strtok_r(text, "\n", &save); line;
-         line = strtok_r(NULL, "\n", &save)) {
-      if (line_no++ >= 64) {
-        log_line("mount snapshot (%s): further entries omitted", when);
-        break;
-      }
-      log_line("mount: %s", line);
-    }
+    log_line("== mounts (%s), %d total:\n%s(%d shown)", when, count,
+             text, shown);
   }
 
   g_last_mount_hash = hash;
@@ -954,7 +1010,7 @@ static int place_fakelib_file(target_t *t, const char *source,
        hard links. The original path is unlinked before creating the new file,
        so O_TRUNC cannot truncate a hard-linked backup. */
     if (link(destination, backup) != 0 &&
-        copy_file_bytes(destination, backup) != 0) {
+        copy_file_exclusive(destination, backup) != 0) {
       log_line("fakelib: could not preserve %s as %s: %s", destination, backup,
                strerror(errno));
       return -1;
@@ -1390,6 +1446,12 @@ static int unmount_target(target_t *t, const char *reason) {
   t->delayed_diag_at_ms = 0;
   t->pid = 0;
   t->common_lib[0] = '\0';
+  if (g_diag_fp) {
+    fflush(g_diag_fp);
+    fsync(fileno(g_diag_fp));
+    fclose(g_diag_fp);
+    g_diag_fp = NULL;
+  }
   log_line("%s: released (%s)", t->title_id, reason);
   return 0;
 
