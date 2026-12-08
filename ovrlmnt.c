@@ -563,7 +563,7 @@ static int resolve_nullfs_backing_path(const char *path, char *out,
   size_t mount_len = strlen(fs.f_mntonname);
   if (mount_len == 0 || strncmp(path, fs.f_mntonname, mount_len) != 0)
     return 0;
-  if (path[mount_len] != '\\0' && path[mount_len] != '/')
+  if (path[mount_len] != '\0' && path[mount_len] != '/')
     return 0;
 
   const char *suffix = path + mount_len;
