@@ -816,19 +816,20 @@ static int getfsstat_cached(struct statfs **out, int flags) {
   return -1;
 }
 
-static uint32_t mount_text_hash(const char *text) {
-  uint32_t hash = 0x1505;
-  for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
-    hash = (hash * 33U) + *p;
-  return hash;
-}
-
 static uint32_t g_last_mount_hash;
 static int g_have_mount_hash;
 
-/* Capture the visible mount table like mgvd's diagnostics. Entries whose
-   mountpoint starts with prefix_path are always shown; otherwise common
-   payload-only mounts are filtered to keep the snapshot useful. */
+/* mgvd prints every mount entry with its own fprintf straight to the
+   diagnostic stream. The port used to build the whole table in one 64 KiB
+   heap block and hand it to log_line as a single %s; log_line keeps a 1 KiB
+   message buffer, so vsnprintf cut the dump mid-line and everything after it
+   was silently dropped. With FMEM under pressure that allocation plus a fsync
+   per line could also stall the worker while the tree was already mounted over
+   app0, which leaves the console wedged. Stream bounded lines instead: one
+   fopen, one fsync, no truncated content. */
+#define MOUNT_SNAPSHOT_MAX_LINES 256
+#define MOUNT_SNAPSHOT_LINE_LEN 320
+
 static void log_mount_snapshot(const char *when, const char *prefix_path,
                                const char *title_id) {
   if (!g_diag_fp)
@@ -843,12 +844,24 @@ static void log_mount_snapshot(const char *when, const char *prefix_path,
   }
 
   size_t prefix_len = prefix_path ? strlen(prefix_path) : 0;
-  char *text = malloc(65536);
-  if (!text)
-    return;
-  text[0] = '\0';
-  size_t used = 0;
+  char stamp[32];
+  time_t now = time(NULL);
+  struct tm tm_local;
+  localtime_r(&now, &tm_local);
+  strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_local);
+
+  mkdir("/data/app_overlay", 0777);
+  FILE *app_log = fopen("/data/app_overlay/appoverlay.log", "a");
+
+  uint32_t hash = 0x1505;
   int shown = 0;
+  int truncated = 0;
+  char line[MOUNT_SNAPSHOT_LINE_LEN];
+
+#define SNAPSHOT_EMIT()                                                         do {                                                                            if (app_log)                                                                    fprintf(app_log, "[%s] %s\n", stamp, line);                                 fprintf(g_diag_fp, "%s\n", line);                                            for (const unsigned char *h = (const unsigned char *)line; *h; ++h)             hash = (hash * 33U) + *h;                                                 } while (0)
+
+  snprintf(line, sizeof(line), "== mounts (%s), %d total:", when, count);
+  SNAPSHOT_EMIT();
 
   for (int i = 0; i < count; ++i) {
     const char *from = mounts[i].f_mntfromname;
@@ -868,27 +881,42 @@ static void log_mount_snapshot(const char *when, const char *prefix_path,
     if (!selected)
       continue;
 
-    int n = snprintf(text + used, 65536 - used, "%s on %s (%s)\n",
-                     from, on, mounts[i].f_fstypename);
-    if (n < 0 || (size_t)n >= 65536 - used)
+    if (shown >= MOUNT_SNAPSHOT_MAX_LINES) {
+      truncated = 1;
       break;
-    used += (size_t)n;
+    }
+
+    snprintf(line, sizeof(line), "  %s on %s (%s)", from, on,
+             mounts[i].f_fstypename);
+    SNAPSHOT_EMIT();
     ++shown;
   }
 
-  uint32_t hash = mount_text_hash(text);
-  int same = g_have_mount_hash && hash == g_last_mount_hash;
-  if (same) {
-    log_line("== mounts (%s): same %d as above (%d total)", when, shown,
+  if (truncated)
+    snprintf(line, sizeof(line), "  ... more entries not shown (%d total)",
              count);
-  } else {
-    log_line("== mounts (%s), %d total:\n%s(%d shown)", when, count,
-             text, shown);
+  else
+    snprintf(line, sizeof(line), "(%d shown)", shown);
+  SNAPSHOT_EMIT();
+
+#undef SNAPSHOT_EMIT
+
+  if (app_log) {
+    fflush(app_log);
+    fsync(fileno(app_log));
+    fclose(app_log);
+  }
+  fflush(g_diag_fp);
+
+  if (g_have_mount_hash && hash == g_last_mount_hash) {
+    /* Same table as the previous snapshot: the streamed lines above are the
+       record, the hash only keeps the caller-side marker honest. */
+    log_line("== mounts (%s): same %d as the previous snapshot (%d total)",
+             when, shown, count);
   }
 
   g_last_mount_hash = hash;
   g_have_mount_hash = 1;
-  free(text);
 }
 
 static void status_stage(target_t *t, const char *stage) {
@@ -1705,6 +1733,7 @@ static int mount_target(target_t *t, const char *sandbox) {
   log_line("%s: mounting app0 -> _ovl_orig (nullfs)", t->title_id);
   int app0_orig_mount = mount_logged("nullfs", t->title_id, app0, orig);
   int app0_orig_ok = (app0_orig_mount == 0);
+  int mod_ok = 0;
   int tree_ok = 0;
   tree_stats_t st;
   memset(&st, 0, sizeof(st));
@@ -1715,8 +1744,7 @@ static int mount_target(target_t *t, const char *sandbox) {
              t->title_id);
   } else {
     log_line("%s: mounting the mod files -> _ovl_mod (nullfs)", t->title_id);
-    int mod_ok = (mount_logged("nullfs", t->title_id, t->overlay, mod) == 0);
-    (void)mod_ok;
+    mod_ok = (mount_logged("nullfs", t->title_id, t->overlay, mod) == 0);
     if (!mod_ok) {
       log_line("%s: skipping the tree build after the mod mount failure",
                t->title_id);
@@ -1788,6 +1816,19 @@ static int mount_target(target_t *t, const char *sandbox) {
      mount returned 0, app0 otherwise. The same root feeds the "game app0 root
      (original)" listing at 0x1e8da, and the index backup at 0x1e8f4 runs only
      when the app0 -> _ovl_orig mount succeeded (gate at 0x1e8f0). */
+  /* The reference prints this summary straight to the diagnostic stream and
+     only when that stream is open (gate at 0x1e7de, fprintf at 0x1e812);
+     it is not routed through the stage logger. */
+  if (g_diag_fp) {
+    fprintf(g_diag_fp,
+            "overlay: lib %d orig %d mod %d tree %d, %d mod links, %d game "
+            "links, %d errors\n",
+            t->fakelib_union_mounted ? 1 : 0, app0_orig_ok ? 1 : 0,
+            mod_ok ? 1 : 0, tree_ok ? 1 : 0, st.mod_links, st.game_links,
+            st.errors);
+    fflush(g_diag_fp);
+  }
+
   const char *app0_root = app0_orig_ok ? orig : app0;
 
   char eboot_path[MAX_PATH_LEN];
