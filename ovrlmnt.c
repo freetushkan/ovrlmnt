@@ -668,6 +668,56 @@ static uint64_t monotonic_ms(void) {
   return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+/* mgvd reads the optional per-title AMPR mount filter into memory.
+   It is used only to filter mount-path diagnostics; it is not rewritten. */
+static void load_ampr_mount_filter(target_t *t) {
+  if (t->ampr_mount_filter)
+    return;
+
+  char path[MAX_PATH_LEN];
+  snprintf(path, sizeof(path), "/data/app_overlay/%s/ampr_emu.index.game",
+           t->title_id);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    if (errno != ENOENT)
+      log_line("%s: cannot read AMPR mount filter %s: %s", t->title_id, path,
+               strerror(errno));
+    return;
+  }
+
+  const size_t limit = 0x400000;
+  char *buffer = malloc(limit + 1);
+  if (!buffer) {
+    log_line("%s: AMPR mount filter allocation failed", t->title_id);
+    close(fd);
+    return;
+  }
+
+  size_t total = 0;
+  while (total < limit) {
+    ssize_t n = read(fd, buffer + total, limit - total);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      log_line("%s: AMPR mount filter read failed: %s", t->title_id,
+               strerror(errno));
+      free(buffer);
+      close(fd);
+      return;
+    }
+    if (n == 0)
+      break;
+    total += (size_t)n;
+  }
+  close(fd);
+
+  buffer[total] = '\\0';
+  t->ampr_mount_filter = buffer;
+  t->ampr_mount_filter_len = total;
+  log_line("%s: read AMPR mount filter %s (%zu bytes)", t->title_id, path,
+           total);
+}
+
 static void log_ampr_presence(const target_t *t, const char *when) {
   if (!t->common_lib[0]) {
     log_line("%s: %s: common/lib path is not available", t->title_id, when);
