@@ -578,69 +578,6 @@ static int copy_file_bytes(const char *src, const char *dst) {
 
 /* The reference creates copied .mgv-orig backups exclusively.
    Never truncate a pre-existing backup: it may be the only original file. */
-static int copy_file_exclusive(const char *src, const char *dst) {
-  int in_fd = open(src, O_RDONLY);
-  if (in_fd < 0) {
-    log_line("fakelib: open %s failed: %s", src, strerror(errno));
-    return -1;
-  }
-
-  struct stat src_st;
-  if (fstat(in_fd, &src_st) != 0) {
-    int saved = errno;
-    close(in_fd);
-    errno = saved;
-    return -1;
-  }
-
-  int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL, 0777);
-  if (out_fd < 0) {
-    int saved = errno;
-    close(in_fd);
-    errno = saved;
-    log_line("fakelib: exclusive backup create %s failed: %s", dst,
-             strerror(errno));
-    return -1;
-  }
-
-  char buffer[64 * 1024];
-  int failed = 0;
-  ssize_t n;
-  while ((n = read(in_fd, buffer, sizeof(buffer))) > 0) {
-    ssize_t written = 0;
-    while (written < n) {
-      ssize_t w = write(out_fd, buffer + written, (size_t)(n - written));
-      if (w <= 0) {
-        failed = 1;
-        break;
-      }
-      written += w;
-    }
-    if (failed)
-      break;
-  }
-  if (n < 0)
-    failed = 1;
-  if (!failed && fsync(out_fd) != 0)
-    failed = 1;
-  if (!failed && fchmod(out_fd, 0777) != 0)
-    failed = 1;
-
-  int saved = errno;
-  close(out_fd);
-  close(in_fd);
-  if (failed) {
-    unlink(dst);
-    errno = saved ? saved : EIO;
-    log_line("fakelib: exclusive backup copy %s -> %s failed: %s", src, dst,
-             strerror(errno));
-    return -1;
-  }
-  return 0;
-}
-
-/* Return the per-title inner common/lib directory (usually
-   <sandbox>/<random-name>/common/lib), not a guessed fixed path. */
 static int find_common_lib(const char *sandbox, char *out, size_t out_len) {
   DIR *dir = opendir(sandbox);
   if (!dir)
@@ -1077,6 +1014,27 @@ static void restore_merged_fakelib(target_t *t) {
 }
 
 /* Return 1 when installed, 0 when deliberately left untouched, -1 on failure. */
+/* The reference keeps a registry of everything it placed: a count at
+   0xad5a6, a 4-byte flag per entry at 0xad5a7 and 0x400-byte paths at
+   0xad5c0. The flag records whether a .mgv-orig backup exists, which is what
+   teardown uses to decide between restoring and deleting. Entries are written
+   both for files placed now and for files reused from an earlier launch
+   (0x209a7-0x209ea and 0x20d0d-0x20d50). */
+static void fakelib_register(target_t *t, const char *destination,
+                             int had_backup) {
+  if (t->fakelib_count >= MAX_FAKELIB_FILES)
+    return;
+  fakelib_item_t *item = &t->fakelib_items[t->fakelib_count++];
+  memset(item, 0, sizeof(*item));
+  snprintf(item->backup, sizeof(item->backup), "%s.mgv-orig", destination);
+  strlcpy(item->destination, destination, sizeof(item->destination));
+  const char *slash = strrchr(destination, '/');
+  strlcpy(item->name, slash ? slash + 1 : destination, sizeof(item->name));
+  item->had_original = had_backup;
+  item->installed = 1;
+  t->fakelib_merged = 1;
+}
+
 static int place_fakelib_file(target_t *t, const char *source,
                               const char *target_dir, const char *name) {
   char destination[MAX_PATH_LEN], backup[MAX_PATH_LEN];
@@ -1084,98 +1042,77 @@ static int place_fakelib_file(target_t *t, const char *source,
   snprintf(backup, sizeof(backup), "%s.mgv-orig", destination);
 
   struct stat source_st, dest_st;
-  if (lstat(source, &source_st) != 0 || !S_ISREG(source_st.st_mode)) {
+  if (stat(source, &source_st) != 0 || !S_ISREG(source_st.st_mode)) {
     log_line("fakelib: %s is not a readable regular file", source);
     return -1;
   }
 
-  int dest_exists = path_exists(destination, &dest_st);
-  int backup_exists = path_exists(backup, NULL);
-
-  /* Recover a backup left by an interrupted launch before creating a new one. */
-  if (backup_exists && !dest_exists) {
-    if (rename(backup, destination) != 0) {
-      if (copy_file_bytes(backup, destination) != 0) {
-        log_line("fakelib: cannot restore previous backup %s -> %s: %s",
-                 backup, destination, strerror(errno));
-        return -1;
-      }
-      unlink(backup);
+  /* 0x20911-0x20951: a .mgv-orig left behind by an interrupted launch goes
+     back before anything else is decided. */
+  int has_dest = lstat(destination, &dest_st) == 0;
+  if (!has_dest && lstat(backup, NULL) == 0) {
+    if (rename(backup, destination) == 0) {
+      log_line("%s: the other tool's file left aside by an earlier launch "
+               "put back", destination);
+      has_dest = lstat(destination, &dest_st) == 0;
     }
-    log_line("%s: restored a previous .mgv-orig backup", t->title_id);
-    dest_exists = path_exists(destination, &dest_st);
-    backup_exists = path_exists(backup, NULL);
   }
 
-  /* An existing pair means a prior replacement/backup is already present.
-     Do not overwrite either one; this is the reference binary's safe branch. */
-  if (backup_exists && dest_exists) {
-    log_line("fakelib: %s and %s both exist; left as they are", destination,
-             backup);
+  /* 0x20973-0x20991 compares exactly two 32-bit words - st_dev then st_ino -
+     because both __dev_t and __ino_t are 4 bytes wide here. Equal means the
+     file already in place is our own copy from an earlier launch, so it is
+     reused and registered (0x209a7-0x209ea) instead of being replaced. */
+  if (has_dest && dest_st.st_dev == source_st.st_dev &&
+      dest_st.st_ino == source_st.st_ino) {
+    fakelib_register(t, destination, lstat(backup, NULL) == 0);
+    log_line("%s is ours from an earlier launch, reused", destination);
     return 0;
   }
 
-  if (t->fakelib_count >= MAX_FAKELIB_FILES) {
-    log_line("fakelib: file limit (%d) reached", MAX_FAKELIB_FILES);
-    return -1;
+  int had_original = 0;
+  if (has_dest) {
+    /* 0x20b21-0x20b54: the other tool's original is moved aside. A backup
+       that already exists is a hard failure (0x20ba3 returns -1). */
+    if (lstat(backup, NULL) == 0) {
+      log_line("%s (%lld bytes) and %s both exist: left as they are",
+               destination, (long long)dest_st.st_size, backup);
+      return -1;
+    }
+    if (rename(destination, backup) != 0) {
+      log_line("%s (%lld bytes) cannot be set aside: %s", destination,
+               (long long)dest_st.st_size, strerror(errno));
+      return -1;
+    }
+    log_line("%s of the other tool (%lld bytes) set aside as .mgv-orig for "
+             "this launch", destination, (long long)dest_st.st_size);
+    had_original = 1;
   }
 
-  fakelib_item_t pending;
-  memset(&pending, 0, sizeof(pending));
-  strlcpy(pending.name, name, sizeof(pending.name));
-  strlcpy(pending.destination, destination, sizeof(pending.destination));
-  strlcpy(pending.backup, backup, sizeof(pending.backup));
-  pending.had_original = dest_exists;
-
-  if (dest_exists) {
-    if (S_ISDIR(dest_st.st_mode)) {
-      log_line("fakelib: %s is a directory; refusing to replace it",
-               destination);
-      return -1;
-    }
-
-    /* Prefer a hard-link backup; use a byte copy when the filesystem rejects
-       hard links. The original path is unlinked before creating the new file,
-       so O_TRUNC cannot truncate a hard-linked backup. */
-    if (link(destination, backup) != 0 &&
-        copy_file_exclusive(destination, backup) != 0) {
-      log_line("fakelib: could not preserve %s as %s: %s", destination, backup,
-               strerror(errno));
-      return -1;
-    }
-    if (unlink(destination) != 0) {
-      int saved = errno;
-      if (rename(backup, destination) != 0)
-        log_line("fakelib: failed to put back %s after unlink error: %s",
-                 destination, strerror(errno));
-      log_line("fakelib: cannot detach %s before replacement: %s",
-               destination, strerror(saved));
-      return -1;
-    }
-  }
-
-  if (copy_file_bytes(source, destination) != 0) {
-    int saved = errno;
-    if (pending.had_original && path_exists(backup, NULL)) {
-      if (rename(backup, destination) != 0) {
-        if (copy_file_bytes(backup, destination) == 0)
-          unlink(backup);
-        else
-          log_line("fakelib: original backup retained at %s", backup);
+  /* 0x20a31-0x20a39: a hard link places our file without copying and keeps
+     st_dev/st_ino identical, which is what lets the next launch recognise it.
+     A 64 KiB copy with fchmod 0777 and fsync is only the fallback
+     (0x20a4a-0x20afd). */
+  if (link(source, destination) != 0) {
+    int link_error = errno;
+    if (copy_file_bytes(source, destination) != 0) {
+      log_line("link %s refused (%s), copy failed too; source %s (%lld bytes), "
+               "target dir %s", destination, strerror(link_error), source,
+               (long long)source_st.st_size, target_dir);
+      if (had_original && rename(backup, destination) == 0) {
+        log_line("%s: the other tool's file put back", destination);
+        return 0;
       }
-    } else {
-      unlink(destination);
+      if (!had_original)
+        unlink(destination);
+      return -1;
     }
-    errno = saved;
-    log_line("fakelib: copy %s -> %s failed: %s", source, destination,
-             strerror(saved));
-    return -1;
+    log_line("link %s refused (%s), copied instead; source %s (%lld bytes)",
+             destination, strerror(link_error), source,
+             (long long)source_st.st_size);
   }
 
-  pending.installed = 1;
-  t->fakelib_items[t->fakelib_count++] = pending;
-  t->fakelib_merged = 1;
-  log_line("fakelib/%s placed at %s (%lld bytes)", name, destination,
+  fakelib_register(t, destination, had_original);
+  log_line("%s placed (%lld bytes)", destination,
            (long long)source_st.st_size);
   return 1;
 }
@@ -1193,10 +1130,13 @@ static int merge_fakelib_into_existing_layer(target_t *t,
   struct dirent *entry;
   int placed = 0;
   int failed = 0;
+  int seen = 0;
 
-  while ((entry = readdir(dir)) != NULL) {
+  /* 0x1e158/0x1e26e: the reference walks at most 8 directory entries. */
+  while ((entry = readdir(dir)) != NULL && seen < 8) {
     if (is_dot(entry->d_name))
       continue;
+    ++seen;
     if (!is_library_file(entry->d_name)) {
       log_line("%s/%s is not a library (.sprx/.prx), skipped", fakelib_dir,
                entry->d_name);
@@ -1224,9 +1164,10 @@ static int merge_fakelib_into_existing_layer(target_t *t,
   }
 
   closedir(dir);
-  if (placed)
-    log_line("fakelib merged: %d file(s) placed into the existing library layer",
-             placed);
+  /* 0x1e28e-0x1e2db: the layer is listed again after the merge so a session
+     that raced with another payload stays visible in the log. */
+  log_line("fakelib: existing layer %s: %d file(s) linked into it, no unionfs "
+           "of ours", backing_lib, placed);
   if (failed)
     log_line("fakelib: %d file(s) could not be placed", failed);
   return failed ? -1 : placed;
