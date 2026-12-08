@@ -21,12 +21,14 @@ When the matching game sandbox is ready, the payload:
 
 1. Finds the title sandbox and its inner `*/common/lib` directory.
 2. Handles `fakelib/` first:
-   - If `common/lib` is already a mount point owned by another layer, it does
-     **not** create a second `unionfs`. It copies the selected `.sprx` and
-     `.prx` files into that existing layer and preserves colliding files as
+   - It checks the visible path with `statfs()`. When it is a `nullfs` view
+     (including a view inherited from a parent mount), it resolves the backing
+     directory using `f_mntfromname` and the suffix below `f_mntonname`. It
+     does **not** create a second `unionfs`; it copies selected `.sprx` and
+     `.prx` files into the existing layer and preserves colliding files as
      `.mgv-orig` backups for restoration when the game exits.
-   - If there is no existing mount layer, it mounts one `unionfs` from the
-     title's `fakelib/` directory onto the discovered `common/lib`.
+   - If no `nullfs` view is found, it mounts one `unionfs` from the title's
+     `fakelib/` directory onto the discovered `common/lib`.
    - If the inner library path does not appear, fakelib is skipped rather than
      mounting to a guessed path.
 3. Mounts the original `app0` at `_ovl_orig` and the localization folder at
