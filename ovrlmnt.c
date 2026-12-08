@@ -494,6 +494,7 @@ typedef struct {
   char diag_path[MAX_PATH_LEN];
   char status_header[512];
   uint64_t started_mono_ms;
+  time_t started_wall_time; /* wall-clock start for the status header */
   int fakelib_union_mounted;
   int fakelib_merged;
   int fakelib_count;
@@ -1695,94 +1696,98 @@ static int mount_target(target_t *t, const char *sandbox) {
     return -1;
   }
 
+  /* The reference does not abort on a failed mount: every failure jumps to the
+     shared report at 0x1e7d0 (app0 -> _ovl_orig at 0x1e59d, the mod mount at
+     0x1e610, the tree gates at 0x1e699/0x1e6a6, the tree mount at 0x1f01a).
+     The remaining mounts are skipped, but the eboot.bin probe, the app0
+     listing, the mount snapshot and the libSceAmpr check still run, and the
+     index backup is gated only on the app0 -> _ovl_orig result. */
   log_line("%s: mounting app0 -> _ovl_orig (nullfs)", t->title_id);
-  /* The reference keeps this result in [rbp-0x48] (0x1e595) and reuses it for
-     the eboot.bin root choice and the index-backup gate. */
   int app0_orig_mount = mount_logged("nullfs", t->title_id, app0, orig);
-  if (app0_orig_mount != 0) {
-    unmount_target(t, "mount rollback");
-    return -1;
-  }
-
-  log_line("%s: mounting the mod files -> _ovl_mod (nullfs)", t->title_id);
-  if (mount_logged("nullfs", t->title_id, t->overlay, mod) != 0) {
-    unmount_target(t, "mount rollback");
-    return -1;
-  }
-
-  rm_tree(tree);
-  log_line("%s: building localization symlink tree", t->title_id);
+  int app0_orig_ok = (app0_orig_mount == 0);
+  int tree_ok = 0;
   tree_stats_t st;
   memset(&st, 0, sizeof(st));
-  link_tree(orig, t->overlay, tree, "", 0, &st);
-  log_line("%s: tree %s: %d dirs, %d game links, %d mod links, %d errors",
-           t->title_id, tree, st.dirs, st.game_links, st.mod_links, st.errors);
-  t->mod_file_count = st.mod_links;
 
-  /* Do not cover app0 when there are no localized files. Roll back an
-     incomplete tree. */
-  if (st.errors != 0) {
-    log_line("%s: not covering app0 (mod links %d, errors %d)", t->title_id,
-             st.mod_links, st.errors);
-    unmount_target(t, "invalid overlay tree");
-    return -1;
-  }
-  if (st.mod_links <= 0) {
-    log_line("%s: no mod links, app0 left untouched", t->title_id);
-    unmount_target(t, "no localized files");
-    return -1;
-  }
-
-  log_line("%s: mounting the tree over app0 (nullfs)", t->title_id);
-  if (mount_logged("nullfs", t->title_id, tree, app0) != 0) {
-    unmount_target(t, "mount rollback");
-    return -1;
-  }
-
-  if (st.first_mod[0]) {
-    char link_path[MAX_PATH_LEN], link_target[MAX_PATH_LEN];
-    char via_game[MAX_PATH_LEN], via_mod[MAX_PATH_LEN];
-    struct stat gs, ms;
-    snprintf(link_path, sizeof(link_path), "%s/%s", tree, st.first_mod);
-    snprintf(via_game, sizeof(via_game), "%s/%s", app0, st.first_mod);
-    snprintf(via_mod, sizeof(via_mod), "%s/%s", t->overlay, st.first_mod);
-
-    ssize_t link_len =
-        readlink(link_path, link_target, sizeof(link_target) - 1);
-    if (link_len >= 0) {
-      link_target[link_len] = '\0';
-      if (strstr(link_target, MOD_NAME "/"))
-        log_line("%s: verify %s: MOD LINK OK -> %s", t->title_id,
-                 st.first_mod, link_target);
-      else
-        log_line("%s: verify %s: unexpected symlink target -> %s",
-                 t->title_id, st.first_mod, link_target);
+  if (!app0_orig_ok) {
+    log_line("%s: skipping the remaining mounts after the app0 -> _ovl_orig "
+             "failure",
+             t->title_id);
+  } else {
+    log_line("%s: mounting the mod files -> _ovl_mod (nullfs)", t->title_id);
+    int mod_ok = (mount_logged("nullfs", t->title_id, t->overlay, mod) == 0);
+    (void)mod_ok;
+    if (!mod_ok) {
+      log_line("%s: skipping the tree build after the mod mount failure",
+               t->title_id);
     } else {
-      log_line("%s: verify %s: readlink failed: %s", t->title_id,
-               st.first_mod, strerror(errno));
-    }
+      rm_tree(tree);
+      log_line("%s: building localization symlink tree", t->title_id);
+      link_tree(orig, t->overlay, tree, "", 0, &st);
+      log_line("%s: tree %s: %d dirs, %d game links, %d mod links, %d errors",
+               t->title_id, tree, st.dirs, st.game_links, st.mod_links,
+               st.errors);
+      t->mod_file_count = st.mod_links;
 
-    if (stat(via_game, &gs) == 0 && stat(via_mod, &ms) == 0) {
-      log_line("%s: visible file sizes: app0=%lld mod=%lld", t->title_id,
-               (long long)gs.st_size, (long long)ms.st_size);
-    } else {
-      log_line("%s: cannot stat first replacement through app0/mod: %s",
-               t->title_id, strerror(errno));
+      if (st.errors != 0) {
+        log_line("%s: not covering app0 (mod links %d, errors %d)",
+                 t->title_id, st.mod_links, st.errors);
+      } else if (st.mod_links <= 0) {
+        log_line("%s: no mod links, app0 left untouched", t->title_id);
+      } else {
+        log_line("%s: mounting the tree over app0 (nullfs)", t->title_id);
+        tree_ok = (mount_logged("nullfs", t->title_id, tree, app0) == 0);
+        if (!tree_ok) {
+          log_line("%s: the tree mount over app0 failed", t->title_id);
+        } else if (st.first_mod[0]) {
+          char link_path[MAX_PATH_LEN], link_target[MAX_PATH_LEN];
+          char via_game[MAX_PATH_LEN], via_mod[MAX_PATH_LEN];
+          struct stat gs, ms;
+          snprintf(link_path, sizeof(link_path), "%s/%s", tree, st.first_mod);
+          snprintf(via_game, sizeof(via_game), "%s/%s", app0, st.first_mod);
+          snprintf(via_mod, sizeof(via_mod), "%s/%s", t->overlay,
+                   st.first_mod);
+
+          ssize_t link_len =
+              readlink(link_path, link_target, sizeof(link_target) - 1);
+          if (link_len >= 0) {
+            link_target[link_len] = '\0';
+            if (strstr(link_target, MOD_NAME "/"))
+              log_line("%s: verify %s: MOD LINK OK -> %s", t->title_id,
+                       st.first_mod, link_target);
+            else
+              log_line("%s: verify %s: unexpected symlink target -> %s",
+                       t->title_id, st.first_mod, link_target);
+          } else {
+            log_line("%s: verify %s: readlink failed: %s", t->title_id,
+                     st.first_mod, strerror(errno));
+          }
+
+          if (stat(via_game, &gs) == 0 && stat(via_mod, &ms) == 0) {
+            log_line("%s: visible file sizes: app0=%lld mod=%lld",
+                     t->title_id, (long long)gs.st_size,
+                     (long long)ms.st_size);
+          } else {
+            log_line("%s: cannot stat first replacement through app0/mod: %s",
+                     t->title_id, strerror(errno));
+          }
+        }
+      }
     }
   }
 
-  t->mounted = 1;
-  log_line("%s: overlay active on %s", t->title_id, sandbox);
-  log_line("%s: applied %s -> %s", t->title_id, t->overlay, sandbox);
-  status_stage(t, "right after the overlay");
+  if (tree_ok) {
+    t->mounted = 1;
+    log_line("%s: overlay active on %s", t->title_id, sandbox);
+    log_line("%s: applied %s -> %s", t->title_id, t->overlay, sandbox);
+    status_stage(t, "right after the overlay");
+  }
 
-  /* The reference probes eboot.bin through a root selected with cmove at
-     0x1e84e: [rbp-0x2230] (_ovl_orig) when the app0 -> _ovl_orig nullfs mount
-     returned 0, otherwise [rbp-0x2630] (app0). The same selected root is used
-     for the "game app0 root (original)" listing at 0x1e8da. The index backup
-     at 0x1e8f4 is skipped entirely when that mount failed (0x1e8f0), and its
-     source is always _ovl_orig. */
-  int app0_orig_ok = (app0_orig_mount == 0);
+  /* Diagnostics run whatever the mount results were. The eboot.bin root is
+     selected with cmove at 0x1e84e: _ovl_orig when the app0 -> _ovl_orig nullfs
+     mount returned 0, app0 otherwise. The same root feeds the "game app0 root
+     (original)" listing at 0x1e8da, and the index backup at 0x1e8f4 runs only
+     when the app0 -> _ovl_orig mount succeeded (gate at 0x1e8f0). */
   const char *app0_root = app0_orig_ok ? orig : app0;
 
   char eboot_path[MAX_PATH_LEN];
@@ -1802,6 +1807,14 @@ static int mount_target(target_t *t, const char *sandbox) {
   log_ampr_presence(t, "right after the overlay");
   list_directory("system libs right after the overlay", t->common_lib, 200,
                  NULL);
+
+  /* The reference leaves a partially mounted stack in place and relies on the
+     later teardown. The port still rolls back here so a failed attempt does not
+     block the next one through the stale-mount guard above. */
+  if (!tree_ok) {
+    unmount_target(t, "mount rollback");
+    return -1;
+  }
   return 0;
 }
 
