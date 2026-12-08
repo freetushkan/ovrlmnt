@@ -56,6 +56,8 @@
 
 #define MAX_PATH_LEN 1024
 #define JOINED_PATH_LEN 2048
+#define MAX_FAKELIB_FILES 64
+#define MAX_LIB_NAME 128
 
 #ifndef SANDBOX_ROOT
 #define SANDBOX_ROOT "/mnt/sandbox"
@@ -522,30 +524,54 @@ static int place_lib(const char *layer, const char *src, const char *name) {
   char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
   snprintf(dst, sizeof(dst), "%s/%s", layer, name);
   snprintf(bak, sizeof(bak), "%s.ovrlmnt-orig", dst);
-  struct stat ss, ds;
-  if (stat(src, &ss) == 0 && stat(dst, &ds) == 0 && ss.st_dev == ds.st_dev &&
+
+  struct stat ss, ds, bs;
+  if (stat(src, &ss) != 0) {
+    log_line("fakelib: source %s is unavailable: %s", src, strerror(errno));
+    return -1;
+  }
+  if (stat(dst, &ds) == 0 && ss.st_dev == ds.st_dev &&
       ss.st_ino == ds.st_ino) {
-    log_line("%s is ours from an earlier launch, reused", dst);
+    log_line("%s is already linked to this overlay", dst);
     return 0;
   }
+
+  int backed_up = 0;
   if (lstat(dst, &ds) == 0) {
-    unlink(bak);
+    if (lstat(bak, &bs) == 0) {
+      log_line("fakelib: backup %s already exists; refusing to overwrite it",
+               bak);
+      return -1;
+    }
     if (rename(dst, bak) != 0) {
       log_line("fakelib: set aside %s failed: %s", dst, strerror(errno));
       return -1;
     }
-  }
-  if (link(src, dst) == 0)
-    return 0;
-  if (copy_file(src, dst) != 0) {
-    log_line("fakelib: %s not placed: %s", name, strerror(errno));
+    backed_up = 1;
+  } else if (errno != ENOENT) {
+    log_line("fakelib: inspect %s failed: %s", dst, strerror(errno));
     return -1;
   }
-  return 0;
+
+  if (link(src, dst) == 0)
+    return 0;
+
+  if (copy_file(src, dst) == 0)
+    return 0;
+
+  int saved_errno = errno;
+  unlink(dst);
+  if (backed_up && rename(bak, dst) != 0)
+    log_line("fakelib: rollback of %s failed: %s", dst, strerror(errno));
+  errno = saved_errno;
+  log_line("fakelib: %s not placed: %s", name, strerror(errno));
+  return -1;
 }
 
 static int merge_fakelib(const char *title, const char *fakelib,
-                         const char *layer) {
+                         const char *layer,
+                         char installed[MAX_FAKELIB_FILES][MAX_LIB_NAME],
+                         int *installed_count) {
   DIR *dir = opendir(fakelib);
   if (!dir)
     return -1;
@@ -562,10 +588,19 @@ static int merge_fakelib(const char *title, const char *fakelib,
                entry->d_name);
       continue;
     }
+    if (*installed_count >= MAX_FAKELIB_FILES ||
+        strlen(entry->d_name) >= MAX_LIB_NAME) {
+      log_line("fakelib: installation list full or name too long; skipped %s",
+               entry->d_name);
+      continue;
+    }
     char src[MAX_PATH_LEN];
     snprintf(src, sizeof(src), "%s/%s", fakelib, entry->d_name);
-    if (place_lib(layer, src, entry->d_name) == 0)
+    if (place_lib(layer, src, entry->d_name) == 0) {
+      strlcpy(installed[*installed_count], entry->d_name, MAX_LIB_NAME);
+      ++*installed_count;
       ++n;
+    }
   }
   closedir(dir);
   log_line("%s: fakelib merged into the existing layer %s: %d file(s)", title,
@@ -573,9 +608,10 @@ static int merge_fakelib(const char *title, const char *fakelib,
   return n > 0 ? 0 : -1;
 }
 
-static int mount_fakelib(const char *title, const char *overlay,
-                         const char *sandbox, char *common_out,
-                         size_t common_len, int *merged) {
+static int mount_fakelib(
+    const char *title, const char *overlay, const char *sandbox,
+    char *common_out, size_t common_len, int *merged,
+    char installed[MAX_FAKELIB_FILES][MAX_LIB_NAME], int *installed_count) {
   char fakelib[MAX_PATH_LEN];
   snprintf(fakelib, sizeof(fakelib), "%s/fakelib", overlay);
   *merged = 0;
@@ -592,7 +628,7 @@ static int mount_fakelib(const char *title, const char *overlay,
              "of ours",
              title, upper);
     *merged = 1;
-    return merge_fakelib(title, fakelib, upper);
+    return merge_fakelib(title, fakelib, upper, installed, installed_count);
   }
 
   log_line("%s: mounting fakelib (unionfs over the system libs)", title);
@@ -621,6 +657,8 @@ typedef struct {
   int mounted;
   int fakelib_union;
   int fakelib_merged;
+  int fakelib_file_count;
+  char fakelib_files[MAX_FAKELIB_FILES][MAX_LIB_NAME];
   int watch_started;
   char fakelib_layer[MAX_PATH_LEN];
   pid_t pid;
@@ -797,7 +835,7 @@ static pid_t find_pid_by_comm(const char *comm) {
 
     const struct kinfo_proc *kp =
         (const struct kinfo_proc *)(const void *)(buf + offset);
-    if (strcmp(kp->ki_comm, comm) == 0) {
+    if (strncmp(kp->ki_comm, comm, sizeof(kp->ki_comm)) == 0) {
       found = kp->ki_pid;
       break;
     }
@@ -849,7 +887,7 @@ static void paths_for(const target_t *t, char *app0, char *orig, char *mod,
   snprintf(tree, MAX_PATH_LEN, "%s/%s", t->sandbox, TREE_NAME);
 }
 
-static void restore_merged_libs(target_t *t);
+static int restore_merged_libs(target_t *t);
 
 static int unmount_target(target_t *t, const char *reason) {
   if (!t->mounted && !t->sandbox[0])
@@ -860,7 +898,8 @@ static int unmount_target(target_t *t, const char *reason) {
   paths_for(t, app0, orig, mod, tree);
 
   int failed = 0;
-  restore_merged_libs(t);
+  if (restore_merged_libs(t) != 0)
+    failed = 1;
 
   /* Never unmount the console's original app0 PFS. Only remove layers whose
      source is one of the mountpoints created by this payload. */
@@ -887,6 +926,7 @@ static int unmount_target(target_t *t, const char *reason) {
     t->mounted = 0;
     t->fakelib_union = 0;
     t->fakelib_merged = 0;
+    t->fakelib_file_count = 0;
     t->watch_started = 0;
     log_line("%s: released (%s)", t->title_id, reason);
   } else {
@@ -896,30 +936,35 @@ static int unmount_target(target_t *t, const char *reason) {
   return failed ? -1 : 0;
 }
 
-static void restore_merged_libs(target_t *t) {
+static int restore_merged_libs(target_t *t) {
   if (!t->fakelib_merged || !t->fakelib_layer[0])
-    return;
-  char fakelib[MAX_PATH_LEN];
-  snprintf(fakelib, sizeof(fakelib), "%s/fakelib", t->overlay);
-  DIR *dir = opendir(fakelib);
-  if (!dir)
-    return;
-  struct dirent *entry;
-  while ((entry = readdir(dir)) != NULL) {
-    if (is_dot(entry->d_name) || !is_library_file(entry->d_name))
-      continue;
+    return 0;
+
+  int failed = 0;
+  for (int i = 0; i < t->fakelib_file_count; ++i) {
     char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
-    snprintf(dst, sizeof(dst), "%s/%s", t->fakelib_layer, entry->d_name);
+    snprintf(dst, sizeof(dst), "%s/%s", t->fakelib_layer,
+             t->fakelib_files[i]);
     snprintf(bak, sizeof(bak), "%s.ovrlmnt-orig", dst);
-    if (unlink(dst) != 0 && errno != ENOENT)
+
+    if (unlink(dst) != 0 && errno != ENOENT) {
       log_line("fakelib: remove %s failed: %s", dst, strerror(errno));
-    else
-      log_line("fakelib: removed %s", dst);
+      failed = 1;
+      continue;
+    }
     if (rename(bak, dst) == 0)
-      log_line("fakelib: %s put back", dst);
+      log_line("fakelib: restored %s", dst);
+    else if (errno != ENOENT) {
+      log_line("fakelib: restore %s failed: %s", dst, strerror(errno));
+      failed = 1;
+    }
   }
-  closedir(dir);
-  t->fakelib_merged = 0;
+
+  if (!failed) {
+    t->fakelib_file_count = 0;
+    t->fakelib_merged = 0;
+  }
+  return failed ? -1 : 0;
 }
 
 static int mount_target(target_t *t, const char *sandbox) {
@@ -946,15 +991,23 @@ static int mount_target(target_t *t, const char *sandbox) {
     log_line("%s: mkdir %s failed: %s", t->title_id, tree, strerror(errno));
     return -1;
   }
+  if (is_mounted(orig, NULL) || is_mounted(mod, NULL) ||
+      is_mounted(tree, NULL)) {
+    log_line("%s: an overlay work directory is already mounted; refusing to "
+             "reuse it",
+             t->title_id);
+    return -1;
+  }
 
   /* fakelib first: the game resolves libSceAmpr while eboot is still mapping. */
   t->fakelib_merged = 0;
+  t->fakelib_file_count = 0;
   t->fakelib_union = 0;
   t->fakelib_layer[0] = '\0';
   t->common_lib[0] = '\0';
-  int fakelib_rc = mount_fakelib(t->title_id, t->overlay, sandbox,
-                                  t->common_lib, sizeof(t->common_lib),
-                                  &t->fakelib_merged);
+  int fakelib_rc = mount_fakelib(
+      t->title_id, t->overlay, sandbox, t->common_lib, sizeof(t->common_lib),
+      &t->fakelib_merged, t->fakelib_files, &t->fakelib_file_count);
   if (fakelib_rc != 0)
     log_line("%s: fakelib setup failed; continuing with app0 files only",
              t->title_id);
