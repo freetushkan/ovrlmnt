@@ -548,6 +548,31 @@ static int find_common_lib(const char *sandbox, char *out, size_t out_len) {
   return found ? 0 : -1;
 }
 
+/* mgvd's mount resolver follows a nullfs view back to its source.
+   If a parent of common/lib is already nullfs-mounted by another payload,
+   merging into the visible path can land in the wrong layer; translate the
+   path through f_mntfromname plus the suffix below f_mntonname instead. */
+static int resolve_nullfs_backing_path(const char *path, char *out,
+                                       size_t out_len) {
+  struct statfs fs;
+  if (statfs(path, &fs) != 0)
+    return 0;
+  if (strcmp(fs.f_fstypename, "nullfs") != 0)
+    return 0;
+
+  size_t mount_len = strlen(fs.f_mntonname);
+  if (mount_len == 0 || strncmp(path, fs.f_mntonname, mount_len) != 0)
+    return 0;
+  if (path[mount_len] != '\\0' && path[mount_len] != '/')
+    return 0;
+
+  const char *suffix = path + mount_len;
+  if (snprintf(out, out_len, "%s%s", fs.f_mntfromname, suffix) >=
+      (int)out_len)
+    return 0;
+  return dir_exists(out);
+}
+
 static void restore_merged_fakelib(target_t *t) {
   for (int i = t->fakelib_count - 1; i >= 0; --i) {
     fakelib_item_t *item = &t->fakelib_items[i];
@@ -720,13 +745,14 @@ static int prepare_fakelib(target_t *t) {
     return 0;
   }
 
-  struct statfs layer;
-  if (find_layer(common_lib, &layer)) {
-    log_line("other tool's library layer before ours: %s (%s)",
-             layer.f_mntonname, layer.f_fstypename);
+  char backing_lib[MAX_PATH_LEN] = {0};
+  if (resolve_nullfs_backing_path(common_lib, backing_lib,
+                                  sizeof(backing_lib))) {
+    log_line("other tool's library layer before ours: %s -> %s",
+             common_lib, backing_lib);
     log_line("adding our fakelib files to the existing library layer (no second unionfs)");
     int result =
-        merge_fakelib_into_existing_layer(t, fakelib_dir, common_lib);
+        merge_fakelib_into_existing_layer(t, fakelib_dir, backing_lib);
     if (result < 0)
       return -1;
     return 0;
