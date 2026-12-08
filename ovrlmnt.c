@@ -85,6 +85,7 @@
 #endif
 
 static volatile sig_atomic_t g_stop = 0;
+static FILE *g_diag_fp = NULL;
 
 static const char *const g_roots[] = {
     "/data/app_overlay",    "/mnt/usb0/app_overlay", "/mnt/usb1/app_overlay",
@@ -104,19 +105,34 @@ static void log_line(const char *fmt, ...) {
   vsnprintf(message, sizeof(message), fmt, ap);
   va_end(ap);
 
-  fprintf(stderr, "%s\n", message);
+  fprintf(stderr, "[appoverlay] %s\\n", message);
 
-  mkdir(LOG_DIR, 0777);
-  FILE *fp = fopen(LOG_FILE, "a");
-  if (!fp)
-    return;
+  mkdir("/data/app_overlay", 0777);
   time_t now = time(NULL);
   struct tm tm_local;
   localtime_r(&now, &tm_local);
   char stamp[32];
   strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_local);
-  fprintf(fp, "[%s] %s\n", stamp, message);
-  fclose(fp);
+
+  FILE *app_log = fopen("/data/app_overlay/appoverlay.log", "a");
+  if (app_log) {
+    fprintf(app_log, "[%s] %s\\n", stamp, message);
+    fflush(app_log);
+    fsync(fileno(app_log));
+    fclose(app_log);
+  }
+
+  if (g_diag_fp) {
+    fprintf(g_diag_fp, "%s\\n", message);
+    fflush(g_diag_fp);
+  }
+
+  mkdir(LOG_DIR, 0777);
+  FILE *fp = fopen(LOG_FILE, "a");
+  if (fp) {
+    fprintf(fp, "[%s] %s\\n", stamp, message);
+    fclose(fp);
+  }
 }
 
 static int dir_exists(const char *path) {
@@ -440,6 +456,7 @@ typedef struct {
   time_t next_pid_scan;
   char common_lib[MAX_PATH_LEN]; /* visible path to the runtime common/lib directory */
   char status_path[MAX_PATH_LEN];
+  char diag_path[MAX_PATH_LEN];
   char status_header[512];
   uint64_t started_mono_ms;
   uint64_t delayed_diag_at_ms;
@@ -579,7 +596,7 @@ static void cleanup_ampr_state(const char *title_id) {
              strerror(errno));
 
   for (int i = 0; names[i]; ++i) {
-    snprintf(path, sizeof(path), "/data/app_overlay/%s/%s", title_id,
+    snprintf(path, sizeof(path), "/data/app_overlay/%s_%s", title_id,
              names[i]);
     if (unlink(path) == 0)
       log_line("%s: removed stale AMPR state %s", title_id, names[i]);
@@ -720,7 +737,7 @@ static void log_mount_snapshot(const char *when, const char *prefix_path) {
 static void status_stage(target_t *t, const char *stage) {
   if (!t->status_path[0] || !stage || !stage[0])
     return;
-  FILE *fp = fopen(t->status_path, "a");
+  FILE *fp = fopen(t->status_path, "w");
   if (!fp)
     return;
   uint64_t now = monotonic_ms();
@@ -738,7 +755,19 @@ static void init_status_file(target_t *t, pid_t syscore_pid) {
 
   snprintf(t->status_path, sizeof(t->status_path),
            "/data/app_overlay/running_%s.txt", t->title_id);
+  snprintf(t->diag_path, sizeof(t->diag_path),
+           "/data/app_overlay/diag_%s.txt", t->title_id);
   t->started_mono_ms = monotonic_ms();
+
+  mkdir("/data/app_overlay", 0777);
+  if (g_diag_fp) {
+    fclose(g_diag_fp);
+    g_diag_fp = NULL;
+  }
+  g_diag_fp = fopen(t->diag_path, "w");
+  if (!g_diag_fp)
+    log_line("%s: cannot open diagnostic file %s: %s", t->title_id,
+             t->diag_path, strerror(errno));
 
   time_t now = time(NULL);
   struct tm local_tm;
@@ -1028,7 +1057,7 @@ static int prepare_fakelib(target_t *t) {
   int waited_ms = 0;
   /* The reference waits for the runtime-created child/common/lib path rather
      than assuming that the inner sandbox directory name is fixed. */
-  while (!g_stop && waited_ms <= 10000) {
+  while (!g_stop && waited_ms <= 15000) {
     if (find_common_lib(t->sandbox, common_lib, sizeof(common_lib)) == 0)
       break;
     usleep(5000);
@@ -1042,9 +1071,9 @@ static int prepare_fakelib(target_t *t) {
   strlcpy(t->common_lib, common_lib, sizeof(t->common_lib));
   status_stage(t, "system libs before our fakelib");
   log_mount_snapshot("system libs before our fakelib", common_lib);
-  list_directory("system libs before our fakelib", common_lib, 40, "ampr");
+  list_directory("system libs before our fakelib", common_lib, 20, "ampr");
   if (!have_fakelib) {
-    list_directory("system libs (no fakelib of ours)", common_lib, 40, NULL);
+    list_directory("system libs (no fakelib of ours)", common_lib, 200, NULL);
     return 0;
   }
 
