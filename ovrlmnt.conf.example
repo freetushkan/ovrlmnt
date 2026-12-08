@@ -1,0 +1,13 @@
+# ovrlmnt runtime configuration
+#
+# Enable or disable automatic overlay exclusion by title ID.
+auto_block = true
+
+# Add one or more PPSAxxxxx / CUSAxxxxx IDs to skip.
+# The payload will still allow the game to launch; only its overlay is skipped.
+# You can use a comma-, semicolon-, or space-separated list:
+# blocked_titles = PPSA12345, CUSA67890
+#
+# Or repeat the singular key:
+# blocked_title = PPSA12345
+# blocked_title = CUSA67890
