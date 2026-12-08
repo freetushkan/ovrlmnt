@@ -1236,8 +1236,7 @@ static time_t g_next_discovery = 0;
 static int looks_like_title(const char *name) {
   if (!name || strlen(name) != 9)
     return 0;
-  if (strncmp(name, "PPSA", 4) != 0 && strncmp(name, "CUSA", 4) != 0 &&
-      strncmp(name, "PCAS", 4) != 0 && strncmp(name, "PESA", 4) != 0)
+  if (strncmp(name, "PPSA", 4) != 0 && strncmp(name, "CUSA", 4) != 0)
     return 0;
   for (int i = 4; i < 9; ++i)
     if (name[i] < '0' || name[i] > '9')
@@ -1722,7 +1721,7 @@ static void tick(void) {
 
     int gone = 0;
     if (t->pid <= 0 && time(NULL) >= t->next_pid_scan) {
-      t->pid = find_game_pid();
+      t->pid = find_game_pid(t->title_id);
       t->next_pid_scan = time(NULL) + 1;
       if (t->pid > 0) {
         log_line("%s: eboot.bin appeared, watching pid %d", t->title_id,
