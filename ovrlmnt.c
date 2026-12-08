@@ -438,7 +438,7 @@ typedef struct {
   char sandbox[MAX_PATH_LEN];
   time_t next_try;
   time_t next_pid_scan;
-  char common_lib[MAX_PATH_LEN]; /* visible <sandbox>/*/common/lib path */
+  char common_lib[MAX_PATH_LEN]; /* visible path to the runtime common/lib directory */
   uint64_t delayed_diag_at_ms;
   int delayed_diag_pending;
   int delayed_diag_done;
