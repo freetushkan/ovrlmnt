@@ -59,6 +59,15 @@
 #define MAX_FAKELIB_FILES 64
 #define MAX_LIB_NAME 128
 
+typedef struct {
+  char name[MAX_LIB_NAME];
+  int had_original;
+  dev_t installed_dev;
+  ino_t installed_ino;
+  dev_t original_dev;
+  ino_t original_ino;
+} fakelib_record_t;
+
 #ifndef SANDBOX_ROOT
 #define SANDBOX_ROOT "/mnt/sandbox"
 #endif
@@ -356,12 +365,13 @@ static void link_tree(const char *orig, const char *overlay, const char *tree,
       copy_times(mod_path, &osb);
     if (rel_link(tree, rel, entry->d_name, MOD_NAME, depth, st) == 0) {
       ++st->mod_links;
-      if (!st->first_mod[0])
+      if (!st->first_mod[0]) {
         if (rel && rel[0])
           snprintf(st->first_mod, sizeof(st->first_mod), "%s/%s", rel,
                    entry->d_name);
         else
           snprintf(st->first_mod, sizeof(st->first_mod), "%s", entry->d_name);
+      }
     }
   }
   closedir(dir);
@@ -520,29 +530,45 @@ static int copy_file(const char *src, const char *dst) {
 
 /* Place a library into the active upper layer. Existing files are backed up
    and restored when the game exits. */
-static int place_lib(const char *layer, const char *src, const char *name) {
+/*
+ * Return 0 when a new replacement was installed, 1 when the exact same
+ * source is already present, or -1 on failure. The record identifies the
+ * installed inode and any original file moved aside for restoration.
+ */
+static int place_lib(const char *layer, const char *src, const char *name,
+                     fakelib_record_t *record) {
   char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
+  struct stat source_st, dest_st, backup_st;
   snprintf(dst, sizeof(dst), "%s/%s", layer, name);
   snprintf(bak, sizeof(bak), "%s.ovrlmnt-orig", dst);
 
-  struct stat ss, ds, bs;
-  if (stat(src, &ss) != 0) {
+  if (lstat(src, &source_st) != 0) {
     log_line("fakelib: source %s is unavailable: %s", src, strerror(errno));
     return -1;
   }
-  if (stat(dst, &ds) == 0 && ss.st_dev == ds.st_dev &&
-      ss.st_ino == ds.st_ino) {
+  if (lstat(dst, &dest_st) == 0 &&
+      source_st.st_dev == dest_st.st_dev &&
+      source_st.st_ino == dest_st.st_ino) {
     log_line("%s is already linked to this overlay", dst);
-    return 0;
+    return 1;
   }
 
+  memset(record, 0, sizeof(*record));
+  strlcpy(record->name, name, sizeof(record->name));
   int backed_up = 0;
-  if (lstat(dst, &ds) == 0) {
-    if (lstat(bak, &bs) == 0) {
+  if (lstat(dst, &dest_st) == 0) {
+    if (lstat(bak, &backup_st) == 0) {
       log_line("fakelib: backup %s already exists; refusing to overwrite it",
                bak);
       return -1;
     }
+    if (errno != ENOENT) {
+      log_line("fakelib: inspect %s failed: %s", bak, strerror(errno));
+      return -1;
+    }
+    record->had_original = 1;
+    record->original_dev = dest_st.st_dev;
+    record->original_ino = dest_st.st_ino;
     if (rename(dst, bak) != 0) {
       log_line("fakelib: set aside %s failed: %s", dst, strerror(errno));
       return -1;
@@ -553,24 +579,31 @@ static int place_lib(const char *layer, const char *src, const char *name) {
     return -1;
   }
 
-  if (link(src, dst) == 0)
-    return 0;
+  if (link(src, dst) != 0 && copy_file(src, dst) != 0) {
+    int saved_errno = errno;
+    unlink(dst);
+    if (backed_up && rename(bak, dst) != 0)
+      log_line("fakelib: rollback of %s failed: %s", dst, strerror(errno));
+    errno = saved_errno;
+    log_line("fakelib: %s not placed: %s", name, strerror(errno));
+    return -1;
+  }
 
-  if (copy_file(src, dst) == 0)
-    return 0;
-
-  int saved_errno = errno;
-  unlink(dst);
-  if (backed_up && rename(bak, dst) != 0)
-    log_line("fakelib: rollback of %s failed: %s", dst, strerror(errno));
-  errno = saved_errno;
-  log_line("fakelib: %s not placed: %s", name, strerror(errno));
-  return -1;
+  if (lstat(dst, &dest_st) != 0) {
+    log_line("fakelib: cannot identify installed %s: %s", dst, strerror(errno));
+    unlink(dst);
+    if (backed_up)
+      rename(bak, dst);
+    return -1;
+  }
+  record->installed_dev = dest_st.st_dev;
+  record->installed_ino = dest_st.st_ino;
+  return 0;
 }
 
 static int merge_fakelib(const char *title, const char *fakelib,
                          const char *layer,
-                         char installed[MAX_FAKELIB_FILES][MAX_LIB_NAME],
+                         fakelib_record_t installed[MAX_FAKELIB_FILES],
                          int *installed_count) {
   DIR *dir = opendir(fakelib);
   if (!dir)
@@ -596,9 +629,11 @@ static int merge_fakelib(const char *title, const char *fakelib,
     }
     char src[MAX_PATH_LEN];
     snprintf(src, sizeof(src), "%s/%s", fakelib, entry->d_name);
-    if (place_lib(layer, src, entry->d_name) == 0) {
-      strlcpy(installed[*installed_count], entry->d_name, MAX_LIB_NAME);
-      ++*installed_count;
+    int rc = place_lib(layer, src, entry->d_name,
+                       &installed[*installed_count]);
+    if (rc >= 0) {
+      if (rc == 0)
+        ++*installed_count;
       ++n;
     }
   }
@@ -611,7 +646,7 @@ static int merge_fakelib(const char *title, const char *fakelib,
 static int mount_fakelib(
     const char *title, const char *overlay, const char *sandbox,
     char *common_out, size_t common_len, int *merged,
-    char installed[MAX_FAKELIB_FILES][MAX_LIB_NAME], int *installed_count) {
+    fakelib_record_t installed[MAX_FAKELIB_FILES], int *installed_count) {
   char fakelib[MAX_PATH_LEN];
   snprintf(fakelib, sizeof(fakelib), "%s/fakelib", overlay);
   *merged = 0;
@@ -658,7 +693,7 @@ typedef struct {
   int fakelib_union;
   int fakelib_merged;
   int fakelib_file_count;
-  char fakelib_files[MAX_FAKELIB_FILES][MAX_LIB_NAME];
+  fakelib_record_t fakelib_files[MAX_FAKELIB_FILES];
   int watch_started;
   char fakelib_layer[MAX_PATH_LEN];
   pid_t pid;
@@ -942,21 +977,87 @@ static int restore_merged_libs(target_t *t) {
 
   int failed = 0;
   for (int i = 0; i < t->fakelib_file_count; ++i) {
+    fakelib_record_t *record = &t->fakelib_files[i];
     char dst[MAX_PATH_LEN], bak[JOINED_PATH_LEN];
-    snprintf(dst, sizeof(dst), "%s/%s", t->fakelib_layer,
-             t->fakelib_files[i]);
+    struct stat current, backup;
+    snprintf(dst, sizeof(dst), "%s/%s", t->fakelib_layer, record->name);
     snprintf(bak, sizeof(bak), "%s.ovrlmnt-orig", dst);
 
-    if (unlink(dst) != 0 && errno != ENOENT) {
-      log_line("fakelib: remove %s failed: %s", dst, strerror(errno));
-      failed = 1;
-      continue;
-    }
-    if (rename(bak, dst) == 0)
-      log_line("fakelib: restored %s", dst);
-    else if (errno != ENOENT) {
-      log_line("fakelib: restore %s failed: %s", dst, strerror(errno));
-      failed = 1;
+    int dst_exists = lstat(dst, &current) == 0;
+    int dst_errno = dst_exists ? 0 : errno;
+    int bak_exists = lstat(bak, &backup) == 0;
+    int bak_errno = bak_exists ? 0 : errno;
+
+    if (record->had_original) {
+      if (!bak_exists) {
+        /* A previous cleanup attempt may already have restored this file. */
+        if (dst_exists && current.st_dev == record->original_dev &&
+            current.st_ino == record->original_ino)
+          continue;
+        log_line("fakelib: original backup for %s is missing; preserving "
+                 "current file",
+                 dst);
+        failed = 1;
+        continue;
+      }
+
+      if (dst_exists) {
+        if (current.st_dev != record->installed_dev ||
+            current.st_ino != record->installed_ino) {
+          log_line("fakelib: %s changed after overlay install; refusing to "
+                   "overwrite it",
+                   dst);
+          failed = 1;
+          continue;
+        }
+        if (unlink(dst) != 0) {
+          log_line("fakelib: remove %s failed: %s", dst, strerror(errno));
+          failed = 1;
+          continue;
+        }
+      } else if (dst_errno != ENOENT) {
+        log_line("fakelib: inspect %s failed: %s", dst, strerror(dst_errno));
+        failed = 1;
+        continue;
+      }
+
+      if (rename(bak, dst) != 0) {
+        log_line("fakelib: restore %s failed: %s", dst, strerror(errno));
+        failed = 1;
+      } else {
+        log_line("fakelib: restored %s", dst);
+      }
+    } else {
+      if (bak_exists) {
+        log_line("fakelib: unexpected backup for %s; preserving both files",
+                 dst);
+        failed = 1;
+        continue;
+      }
+      if (!dst_exists) {
+        if (dst_errno != ENOENT) {
+          log_line("fakelib: inspect %s failed: %s", dst, strerror(dst_errno));
+          failed = 1;
+        } else if (bak_errno != ENOENT) {
+          log_line("fakelib: inspect %s failed: %s", bak, strerror(bak_errno));
+          failed = 1;
+        }
+        continue;
+      }
+      if (current.st_dev != record->installed_dev ||
+          current.st_ino != record->installed_ino) {
+        log_line("fakelib: %s changed after overlay install; refusing to "
+                 "remove it",
+                 dst);
+        failed = 1;
+        continue;
+      }
+      if (unlink(dst) != 0) {
+        log_line("fakelib: remove %s failed: %s", dst, strerror(errno));
+        failed = 1;
+      } else {
+        log_line("fakelib: removed %s", dst);
+      }
     }
   }
 
