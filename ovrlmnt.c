@@ -457,6 +457,8 @@ typedef struct {
   char common_lib[MAX_PATH_LEN]; /* visible path to the runtime common/lib directory */
   char status_path[MAX_PATH_LEN];
   char diag_path[MAX_PATH_LEN];
+  char *ampr_mount_filter;
+  size_t ampr_mount_filter_len;
   char status_header[512];
   uint64_t started_mono_ms;
   uint64_t delayed_diag_at_ms;
@@ -669,6 +671,56 @@ static void cleanup_ampr_state(const char *title_id) {
   }
 }
 
+/* mgvd reads the optional per-title AMPR mount filter into memory.
+   It does not rewrite this input file; it is only searched against mount paths. */
+static void load_ampr_mount_filter(target_t *t) {
+  if (t->ampr_mount_filter)
+    return;
+
+  char path[MAX_PATH_LEN];
+  snprintf(path, sizeof(path), "/data/app_overlay/%s/ampr_emu.index.game",
+           t->title_id);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    if (errno != ENOENT)
+      log_line("%s: cannot read AMPR mount filter %s: %s", t->title_id, path,
+               strerror(errno));
+    return;
+  }
+
+  const size_t limit = 0x400000;
+  char *buffer = malloc(limit + 1);
+  if (!buffer) {
+    log_line("%s: AMPR mount filter allocation failed", t->title_id);
+    close(fd);
+    return;
+  }
+
+  size_t total = 0;
+  while (total < limit) {
+    ssize_t n = read(fd, buffer + total, limit - total);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      log_line("%s: AMPR mount filter read failed: %s", t->title_id,
+               strerror(errno));
+      free(buffer);
+      close(fd);
+      return;
+    }
+    if (n == 0)
+      break;
+    total += (size_t)n;
+  }
+  close(fd);
+
+  buffer[total] = '\0';
+  t->ampr_mount_filter = buffer;
+  t->ampr_mount_filter_len = total;
+  log_line("%s: read AMPR mount filter %s (%zu bytes)", t->title_id, path,
+           total);
+}
+
 static void log_ampr_presence(const target_t *t, const char *when) {
   if (!t->common_lib[0]) {
     log_line("%s: %s: common/lib path is not available", t->title_id, when);
@@ -701,7 +753,8 @@ static int g_have_mount_hash;
 /* Capture the visible mount table like mgvd's diagnostics. Entries whose
    mountpoint starts with prefix_path are always shown; otherwise common
    payload-only mounts are filtered to keep the snapshot useful. */
-static void log_mount_snapshot(const char *when, const char *prefix_path) {
+static void log_mount_snapshot(const char *when, const char *prefix_path,
+                               const char *mount_filter) {
   if (!g_diag_fp)
     return;
 
@@ -756,6 +809,10 @@ static void log_mount_snapshot(const char *when, const char *prefix_path) {
     const char *on = mounts[i].f_mntonname;
     const char *from = mounts[i].f_mntfromname;
     int selected = prefix_len && strncmp(on, prefix_path, prefix_len) == 0;
+    if (!selected && mount_filter && mount_filter[0]) {
+      if (strstr(on, mount_filter) || strstr(from, mount_filter))
+        selected = 1;
+    }
 
     if (!selected) {
       if (strstr(on, "shadow") || strstr(from, "shadow") ||
@@ -1126,8 +1183,8 @@ static int prepare_fakelib(target_t *t) {
 
   strlcpy(t->common_lib, common_lib, sizeof(t->common_lib));
   status_stage(t, "system libs before our fakelib");
-  log_mount_snapshot("system libs before our fakelib", common_lib);
   list_directory("system libs before our fakelib", common_lib, 20, "ampr");
+  list_directory("our fakelib directory", fakelib_dir, 40, NULL);
   if (!have_fakelib) {
     list_directory("system libs (no fakelib of ours)", common_lib, 200, NULL);
     return 0;
@@ -1446,6 +1503,9 @@ static int unmount_target(target_t *t, const char *reason) {
   t->delayed_diag_at_ms = 0;
   t->pid = 0;
   t->common_lib[0] = '\0';
+  free(t->ampr_mount_filter);
+  t->ampr_mount_filter = NULL;
+  t->ampr_mount_filter_len = 0;
   log_line("%s: released (%s)", t->title_id, reason);
   if (g_diag_fp) {
     fflush(g_diag_fp);
@@ -1589,7 +1649,9 @@ static int mount_target(target_t *t, const char *sandbox) {
   log_line("%s: overlay active on %s", t->title_id, sandbox);
   log_line("%s: applied %s -> %s", t->title_id, t->overlay, sandbox);
   status_stage(t, "right after the overlay");
-  log_mount_snapshot("right after the overlay", t->common_lib);
+  load_ampr_mount_filter(t);
+  log_mount_snapshot("right after the overlay", t->common_lib,
+                     t->ampr_mount_filter);
   log_ampr_presence(t, "right after the overlay");
   list_directory("system libs right after the overlay", t->common_lib, 40,
                  "ampr");
@@ -1648,7 +1710,8 @@ static void tick(void) {
     if (t->pid > 0 && t->delayed_diag_pending &&
         monotonic_ms() >= t->delayed_diag_at_ms) {
       status_stage(t, "game running, taking the 1.5 s snapshot");
-      log_mount_snapshot("1.5 s after start", t->common_lib);
+      log_mount_snapshot("1.5 s after start", t->common_lib,
+                         t->ampr_mount_filter);
       log_ampr_presence(t, "1.5 s after start");
       list_directory("system libs 1.5 s after start", t->common_lib, 40,
                      "ampr");
