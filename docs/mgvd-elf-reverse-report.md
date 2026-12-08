@@ -113,6 +113,8 @@ are ELF virtual addresses.
 
 ## AMPR integration (important runtime path)
 
+**Porting guard:** the current implementation only checks whether `libSceAmpr.sprx` is visible and records diagnostic snapshots. It does not delete AMPR index/command files. Earlier experimental code attempted to unlink files based on names found in the binary; that behavior was removed because string/path construction evidence does not establish the original deletion conditions, ownership, or lifecycle. Do not reintroduce those unlinks until the corresponding control flow and filesystem operations are confirmed from disassembly.
+
 There is no direct `DT_NEEDED` entry for `libSceAmpr.sprx`. However, the
 binary has two separate AMPR-related runtime paths; describing the ELF as
 having no AMPR relationship would therefore be misleading.
