@@ -201,8 +201,8 @@ static int is_dot(const char *name) {
 
 static int is_library_file(const char *name) {
   size_t len = strlen(name);
-  return (len > 5 && !strcmp(name + len - 5, ".sprx")) ||
-         (len > 4 && !strcmp(name + len - 4, ".prx"));
+  return (len > 5 && !strcasecmp(name + len - 5, ".sprx")) ||
+         (len > 4 && !strcasecmp(name + len - 4, ".prx"));
 }
 
 static void rm_tree(const char *path) {
@@ -562,8 +562,8 @@ static void restore_merged_fakelib(target_t *t) {
       }
       if (rename(item->backup, item->destination) != 0) {
         if (copy_file_bytes(item->backup, item->destination) != 0) {
-          log_line("fakelib: put back %s failed: %s", item->destination,
-                   strerror(errno));
+          log_line("fakelib: put back %s failed: %s; backup retained at %s",
+                   item->destination, strerror(errno), item->backup);
           continue;
         }
         unlink(item->backup);
@@ -649,6 +649,11 @@ static int merge_fakelib_into_existing_layer(target_t *t,
     item->had_original = dest_exists;
 
     if (dest_exists) {
+      if (S_ISDIR(dest_st.st_mode)) {
+        log_line("fakelib: %s is a directory; refusing to replace it",
+                 destination);
+        continue;
+      }
       if (link(destination, backup) != 0 &&
           copy_file_bytes(destination, backup) != 0) {
         log_line("fakelib: could not preserve %s: %s", destination,
@@ -657,13 +662,26 @@ static int merge_fakelib_into_existing_layer(target_t *t,
       }
       log_line("%s of the other tool (%lld bytes) set aside as .mgv-orig for this launch",
                destination, (long long)dest_st.st_size);
+      /* The backup may be a hard link. Unlink the old path before creating
+         the replacement, otherwise O_TRUNC would also truncate the backup. */
+      if (unlink(destination) != 0) {
+        log_line("fakelib: could not detach %s before replacement: %s",
+                 destination, strerror(errno));
+        if (rename(backup, destination) != 0)
+          log_line("fakelib: could not put back %s: %s", destination,
+                   strerror(errno));
+        continue;
+      }
     }
 
     if (copy_file_bytes(source, destination) != 0) {
       if (item->had_original && path_exists(backup, NULL)) {
-        if (rename(backup, destination) != 0)
-          copy_file_bytes(backup, destination);
-        unlink(backup);
+        if (rename(backup, destination) != 0) {
+          if (copy_file_bytes(backup, destination) == 0)
+            unlink(backup);
+          else
+            log_line("fakelib: original backup retained at %s", backup);
+        }
       }
       continue;
     }
