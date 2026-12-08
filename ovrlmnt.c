@@ -644,83 +644,6 @@ static uint64_t monotonic_ms(void) {
   return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-/* mgvd removes stale AMPR-generated state files before starting a title.
-   These are auxiliary runtime indexes/logs, not files from the game image. */
-static void cleanup_ampr_state(const char *title_id) {
-  static const char *const names[] = {
-      "ampr_emu.index", "ampr_emu.index.tmp", "ampr_emu.index.bak",
-      "ampr_assets.index", "ampr_assets.index.runtime", "ampr_commands.bin",
-      NULL};
-  char path[MAX_PATH_LEN];
-
-  snprintf(path, sizeof(path), "/data/app_overlay/%s_ampr_emu.log", title_id);
-  if (unlink(path) == 0)
-    log_line("%s: removed stale AMPR log %s", title_id, path);
-  else if (errno != ENOENT)
-    log_line("%s: cannot remove stale AMPR log %s: %s", title_id, path,
-             strerror(errno));
-
-  for (int i = 0; names[i]; ++i) {
-    snprintf(path, sizeof(path), "/data/app_overlay/%s_%s", title_id,
-             names[i]);
-    if (unlink(path) == 0)
-      log_line("%s: removed stale AMPR state %s", title_id, names[i]);
-    else if (errno != ENOENT)
-      log_line("%s: cannot remove stale AMPR state %s: %s", title_id,
-               names[i], strerror(errno));
-  }
-}
-
-/* mgvd reads the optional per-title AMPR mount filter into memory.
-   It does not rewrite this input file; it is only searched against mount paths. */
-static void load_ampr_mount_filter(target_t *t) {
-  if (t->ampr_mount_filter)
-    return;
-
-  char path[MAX_PATH_LEN];
-  snprintf(path, sizeof(path), "/data/app_overlay/%s/ampr_emu.index.game",
-           t->title_id);
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) {
-    if (errno != ENOENT)
-      log_line("%s: cannot read AMPR mount filter %s: %s", t->title_id, path,
-               strerror(errno));
-    return;
-  }
-
-  const size_t limit = 0x400000;
-  char *buffer = malloc(limit + 1);
-  if (!buffer) {
-    log_line("%s: AMPR mount filter allocation failed", t->title_id);
-    close(fd);
-    return;
-  }
-
-  size_t total = 0;
-  while (total < limit) {
-    ssize_t n = read(fd, buffer + total, limit - total);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      log_line("%s: AMPR mount filter read failed: %s", t->title_id,
-               strerror(errno));
-      free(buffer);
-      close(fd);
-      return;
-    }
-    if (n == 0)
-      break;
-    total += (size_t)n;
-  }
-  close(fd);
-
-  buffer[total] = '\0';
-  t->ampr_mount_filter = buffer;
-  t->ampr_mount_filter_len = total;
-  log_line("%s: read AMPR mount filter %s (%zu bytes)", t->title_id, path,
-           total);
-}
-
 static void log_ampr_presence(const target_t *t, const char *when) {
   if (!t->common_lib[0]) {
     log_line("%s: %s: common/lib path is not available", t->title_id, when);
@@ -1539,7 +1462,7 @@ static int mount_target(target_t *t, const char *sandbox) {
     status_stage(t, "sandbox found");
   }
 
-  cleanup_ampr_state(t->title_id);
+  /* AMPR index/command lifecycle is not yet proven; do not delete files by name. */
   if (prepare_fakelib(t) != 0)
     log_line("%s: fakelib preparation had errors; continuing with app0 overlay",
              t->title_id);
