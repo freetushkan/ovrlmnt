@@ -706,6 +706,7 @@ typedef struct {
 
 static target_t g_targets[MAX_TARGETS];
 static int g_target_count = 0;
+static time_t g_next_discovery = 0;
 
 static int looks_like_title(const char *name) {
   if (!name || strlen(name) != 9)
@@ -1199,7 +1200,11 @@ static int mount_target(target_t *t, const char *sandbox) {
 }
 
 static void tick(void) {
-  discover_targets();
+  time_t now = time(NULL);
+  if (now >= g_next_discovery) {
+    discover_targets();
+    g_next_discovery = now + 1;
+  }
 
   for (int i = 0; i < g_target_count; ++i) {
     target_t *t = &g_targets[i];
