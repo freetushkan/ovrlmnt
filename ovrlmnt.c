@@ -1365,7 +1365,6 @@ static int release_fakelib(target_t *t) {
 
 static target_t g_targets[MAX_TARGETS];
 static int g_target_count = 0;
-static time_t g_next_discovery = 0;
 
 static int looks_like_title(const char *name) {
   if (!name || strlen(name) != 9)
